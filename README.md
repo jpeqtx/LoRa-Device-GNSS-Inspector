@@ -98,14 +98,14 @@ Meshtasticファームウェアの場合も、同じ引数なし実行でAPI特�
 
 ## 対応機器と実機確認（2026年12月14日）
 
-| 機器 | 搭載GNSS | 判定 |
-| --- | --- | --- |
-| M5Stack Cardputer ADV＋Cap LoRa-1262 | AT6668 | 等級B |
-| Seeed SenseCAP T1000-E | AG3335系 | 等級A |
-| LilyGo T-Echo | L76K | 等級D |
-| M5Stack StickS3 | 内蔵なし | 等級E |
-| M5Stack Unit C6L（接続GNSS） | L76K | 等級D |
-| Sony SPRESENSE（災危通報受信機） | 内蔵GNSS（チップ名は応答から特定できず） | 等級A |
+| 機器 | 機器自体のGNSS | 接続モジュールのGNSS | 判定 |
+| --- | --- | --- | --- |
+| M5Stack Cardputer ADV＋Cap LoRa-1262 | 本体には内蔵なし。Cap LoRa-1262にAT6668内蔵 | — | 等級B（Cap内蔵GNSSの判定） |
+| Seeed SenseCAP T1000-E | AG3335系内蔵 | — | 等級A |
+| LilyGo T-Echo | L76K内蔵 | — | 等級D |
+| M5Stack StickS3 | 内蔵なし | 接続なし | 等級E（GNSS自体が無いため判定不能） |
+| M5Stack Unit C6L | 内蔵なし | 接続されていたGNSSモジュールはL76K | 等級D（接続モジュールの判定であり、Unit C6L自体の判定ではない） |
+| Sony SPRESENSE（災危通報受信機） | 内蔵GNSS（チップ名は応答から特定できず） | — | 等級A |
 
 T-Deck／T-Deck Plus、T-LoRa Pager等も、Meshtastic APIの機器特定から判定できます。ただしT-Deck系は搭載GNSSがロットで異なる（MIA-M10Q搭載ロットとL76K搭載ロット）ため、機器名だけでは確定できない場合があり、その旨を表示します。
 
