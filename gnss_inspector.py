@@ -65,13 +65,17 @@ _PROGRESS_CALLBACK = None
 
 def _emit(*args):
     text = " ".join(str(a) for a in args)
-    print(text)
     callback = _PROGRESS_CALLBACK
     if callback is not None:
+        # Window flow: progress/guidance/result go to the window only.
+        # Printing them as well made it look as if identification had
+        # started automatically in the console (2026-12-14 18:42).
         try:
             callback(text)
         except Exception:
-            pass
+            print(text)
+    else:
+        print(text)
 
 
 def classify(data: bytes) -> str:
@@ -741,6 +745,16 @@ def parse_help_commands(text: str) -> list:
     cmds = []
     for line in text.splitlines():
         s = line.strip().lstrip(">#-").strip()
+        # "Commands: status, show, gps" / "status, show, gps"
+        m = re.match(r"(?:commands?|available)\s*[:：]\s*(.+)$", s, re.I)
+        body = m.group(1) if m else s
+        if "," in body and not re.search(r"\b(print|show|list)\b", body, re.I):
+            parts = [t.strip() for t in body.split(",")]
+            if len(parts) >= 2 and all(
+                    re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{1,24}", t)
+                    for t in parts):
+                cmds.extend((t.lower(), "") for t in parts)
+                continue
         m = re.match(r"([A-Za-z][A-Za-z0-9_-]{1,24})\b(.*)$", s)
         if m:
             cmds.append((m.group(1).lower(), m.group(2).strip()))
@@ -777,6 +791,42 @@ def select_readonly_commands(text: str, already_sent=()) -> list:
     return selected
 
 
+def _help_guidance_only(text: str) -> bool:
+    """True when help gave only guidance such as "type 'help' for
+    command list" and no usable command list yet. The first help may
+    have been consumed as the tail of a partial binary line, so the
+    caller sends help once more instead of giving up."""
+    if not re.search(r"type\s+['\"]?help['\"]?|help\s+for\s+(the\s+)?"
+                     r"command\s+list|['\"]help['\"]\s+for", text, re.I):
+        return False
+    return not select_readonly_commands(text)
+
+
+def extract_firmware_name(text: str):
+    """Generic firmware name/version from a console reply, e.g.
+    "Launcher 2.9.1", "Bruce v1.16.1", "Firmware: Foo 1.2".
+    Returns the matched "Name version" string, or None. Nothing is
+    guessed: a name plus a dotted version must be in the reply."""
+    for raw in (text or "").splitlines():
+        line = raw.strip().lstrip(">#-").strip()
+        if not line or re.search(r"unknown command|command not found|"
+                                 r"type\s+['\"]?help", line, re.I):
+            continue
+        m = re.search(r"(?:firmware|version|ver\.?|fw)\s*[:=]\s*"
+                      r"([A-Za-z][A-Za-z0-9 _+./-]{0,40}?\s+v?\d+\.\d+"
+                      r"(?:\.\d+)?[A-Za-z0-9.+-]*)", line, re.I)
+        if m:
+            return re.sub(r"\s+", " ", m.group(1)).strip()
+        m = re.match(r"([A-Za-z][A-Za-z0-9_+./-]{1,30}"
+                     r"(?:\s+[A-Za-z][A-Za-z0-9_+./-]{1,30})?)"
+                     r"\s+v?(\d+\.\d+(?:\.\d+)?[A-Za-z0-9.+-]*)$",
+                     line)
+        if m and m.group(1).lower() not in (
+                "visible", "used", "gps", "qzss", "satellites"):
+            return f"{m.group(1)} {m.group(2)}"
+    return None
+
+
 def parse_console_text(db, text: str) -> dict:
     """Pick device name, GNSS chip name and GNSS-related lines out of a
     console reply. Everything returned came from the device itself (E2);
@@ -784,7 +834,8 @@ def parse_console_text(db, text: str) -> dict:
     info = {"text": text, "device": None, "chip_id": None,
             "chip_name": None, "gnss_lines": [], "l1s_trace": False,
             "l1s_support": False, "l1s_evidence": [],
-            "gnss_receiver": False, "signals": [], "satellite_lines": []}
+            "gnss_receiver": False, "signals": [], "satellite_lines": [],
+            "firmware": extract_firmware_name(text)}
     # Generic L1S reception traces in the device's own output: an actual
     # QZQSM sentence, or L1S / DC Report mentioned as received/tracked.
     # A mere command name or help description does not count.
@@ -975,6 +1026,15 @@ def console_probe(ser, db, confirmed=True):
         return {}, b""
     selected = select_readonly_commands(_console_text(raw),
                                         already_sent=sent)
+    if not selected and _help_guidance_only(_console_text(raw)):
+        # Guidance only ("type 'help' for command list"): the first
+        # help may have been swallowed with a partial line. Flush and
+        # send help once more to get the actual list.
+        safe_write(ser, b"\r\n")
+        probe_port(ser, 0.5)
+        ask("help")
+        selected = select_readonly_commands(_console_text(raw),
+                                            already_sent=sent)
     if not selected and _console_text(raw).count("\n") < 2:
         ask("?")  # help gave no usable list; try the other spelling
         selected = select_readonly_commands(_console_text(raw),
@@ -1054,6 +1114,9 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
                 add(evidence, sline)
         for ev in console.get("l1s_evidence") or []:
             add(evidence, ev)
+        if console.get("firmware"):
+            add(detail, f"ファームウェア: {console['firmware']}"
+                        "（コンソール応答）")
     if systems:
         add(detail, f"NMEAで確認した衛星系: {', '.join(systems)}")
     if mon_ver:
@@ -3376,22 +3439,46 @@ def bridge_for_product(product):
 def should_auto_bridge(info, data, api_info, console_info):
     """Decide from device evidence whether to auto-start the bridge.
 
-    Returns (bool, reason). Bridge only for a silent Espressif native-USB
-    device: Meshtastic API / console / GNSS data identified devices and
-    non-Espressif devices (nRF52 etc.) never get the bridge.
+    Returns (bool, reason). M5Stack bridge-target products (Cardputer
+    ADV, Unit C6L) are judged through the RAM UART Bridge first:
+    the GNSS is queried directly instead of stopping at a console or
+    Meshtastic API reply (YNGMT, 2026-12-14). The same applies to an
+    unidentified Espressif native-USB device, silent or answering a
+    console without identifying itself (launcher console, 18:42);
+    the bridge then discriminates by chip_id. Exceptions: a device
+    identified as having no built-in GNSS and no bridge target
+    (StickS3), a console reply that already carries direct chip /
+    L1S evidence, direct GNSS data, and non-Espressif devices.
     """
-    if api_info and api_info.get("hw_model") is not None:
-        return False, "Meshtastic APIで機器を特定できたため、ブリッジは起動しません"
-    if console_identified(console_info):
-        return False, "コンソール応答で機器を特定できたため、ブリッジは起動しません"
-    if classify(data or b"") != "不明":
-        return False, "機器からデータを受信できたため、ブリッジは起動しません"
-    if data and len(data.strip()) > 0:
-        return False, "機器から応答があるため、ブリッジは起動しません"
     vid = getattr(info, "vid", None) if info is not None else None
     if vid != _ESPRESSIF_VID:
         return False, ("Espressif製USB機器ではないため、"
                        "ブリッジは起動しません")
+    hw_model = (api_info or {}).get("hw_model")
+    device = (console_info or {}).get("device") or {}
+    device_name = str(device.get("name") or "")
+    if hw_model == 121 or "StickS3" in device_name:
+        return False, ("StickS3はGNSS内蔵なしでブリッジ対象外のため、"
+                       "ブリッジは起動しません")
+    if console_info and (console_info.get("chip_id")
+                         or console_info.get("l1s_trace")
+                         or console_info.get("l1s_support")):
+        return False, ("コンソール応答でチップ・L1Sの直接証拠が"
+                       "得られたため、ブリッジは起動しません")
+    if classify(data or b"") in ("NMEA", "UBX", "CASIC"):
+        return False, ("GNSSモジュールから直接データを受信できたため、"
+                       "ブリッジは起動しません")
+    if hw_model in (111, 112) or "Cardputer" in device_name \
+            or "Unit C6L" in device_name or "C6L" in device_name:
+        return True, ("M5Stack製品のため、コンソール・API応答で止まらず"
+                      "RAM UART Bridge経由でGNSSへ直接問い合わせます")
+    if hw_model is not None:
+        return False, ("Meshtastic APIでブリッジ対象外の機器と"
+                       "特定できたため、ブリッジは起動しません")
+    if data and len(data.strip()) > 0:
+        return True, ("コンソール応答はあるがAPI・コンソール・GNSS照会で"
+                      "特定できないEspressif製USB機器のため、ROMブート"
+                      "ローダのチップ識別で判別してブリッジを自動起動します")
     return True, ("無応答のEspressif製USB機器のため、ROMブートローダの"
                   "チップ識別で機種を判別してブリッジを自動起動します")
 
@@ -3595,33 +3682,89 @@ def _download_bridge_segments(ser, name):
         pass  # bridge starts immediately; response may not arrive
 
 
-def _sync_rom(serial, list_ports, dev, before):
-    """Enter ROM download mode and SYNC. Returns (ser, dev)."""
-    ser = _open_serial(serial, dev)
-    _usb_jtag_serial_reset(ser)
-    dev2 = dev
-    sync_data = b"\x07\x07\x12\x20" + b"\x55" * 32
+_ROM_SYNC_DATA = b"\x07\x07\x12\x20" + b"\x55" * 32
+
+
+def _try_rom_sync(ser, attempts=6):
+    """SYNC repeatedly on the same open port, as t-miura's web loader
+    does (romSync: 6 attempts, short timeout, flush between). The port
+    must stay open: closing/reopening USB-Serial-JTAG drops DTR/RTS and
+    the chip boots its normal firmware again, so a reopened port will
+    never answer SYNC unless the reset sequence is sent again."""
     last_err = None
-    for _ in range(10):
+    for _ in range(attempts):
         try:
             ser.reset_input_buffer()
-            _esp_command(ser, esp_packet(_ESP_SYNC, sync_data), _ESP_SYNC, 1.0)
-            return ser, dev2
+        except Exception:
+            pass
+        try:
+            _esp_command(ser, esp_packet(_ESP_SYNC, _ROM_SYNC_DATA),
+                         _ESP_SYNC, 0.3)
+            return True, None
         except Exception as e:
             last_err = e
+            time.sleep(0.05)
+    return False, last_err
+
+
+def _sync_rom(serial, list_ports, dev, before):
+    """Enter ROM download mode and SYNC. Returns (ser, dev).
+
+    Order follows t-miura's web loader (esp_ram_loader.js): try SYNC
+    first in case the board is already in download mode, then repeat
+    [bootloader reset sequence -> SYNC attempts] on the same open
+    port. Only if the port itself disappears (re-enumeration) is it
+    reopened, and then the reset sequence is sent again before SYNC.
+    """
+    ser = _open_serial(serial, dev)
+    dev2 = dev
+    ok, last_err = _try_rom_sync(ser, attempts=2)
+    if ok:
+        return ser, dev2
+    for attempt in range(1, 5):
+        _emit(f"ダウンロードモードへの移行を試みます ({attempt}/4)")
+        try:
+            _usb_jtag_serial_reset(ser)
+        except Exception as e:
+            last_err = e
+        ok, err = _try_rom_sync(ser, attempts=6)
+        if ok:
+            return ser, dev2
+        if err is not None:
+            last_err = err
+        # Port may have re-enumerated under a new COM number. Reopen
+        # only then, and let the next loop send the reset sequence
+        # again on the reopened port before SYNC.
+        present = {p.device for p in list_ports.comports()}
+        if dev2 not in present:
             try:
                 ser.close()
             except Exception:
                 pass
             time.sleep(1.0)
-            dev2 = _wait_port(list_ports, before - {dev}, timeout=10.0) or dev2
+            dev2 = _wait_port(list_ports, before - {dev},
+                              timeout=10.0) or dev2
             try:
                 ser = _open_serial(serial, dev2)
-            except Exception as e2:
-                last_err = e2
-    raise IOError("ROMブートローダと同期できませんでした。"
-                  "ダウンロードモードに入れていない可能性があります。"
-                  f" ({last_err})")
+            except Exception as e:
+                last_err = e
+                time.sleep(1.0)
+                continue
+        else:
+            time.sleep(0.5)
+    try:
+        ser.close()
+    except Exception:
+        pass
+    raise IOError(
+        "ROMブートローダと同期できませんでした。"
+        "ダウンロードモードに入れていない可能性があります。"
+        f" ({last_err})\n"
+        "  対処: 機器のRESETボタンを1回押して1秒待ってから、"
+        "もう一度判別を実行してください。"
+        "それでも入らない場合は、BOOT（G0）ボタンを押したまま"
+        "RESETを押して離し、ダウンロードモードで起動してから"
+        "もう一度実行してください。")
 
 
 def _hard_reset_back(ser):
@@ -3683,36 +3826,9 @@ def start_bridge(serial, list_ports, dev, name):
     _emit(f"RAM UART Bridge ({name}) を起動します。Flashは書き換えません。"
           "リセットで元のファームウェアに戻ります")
     before = {p.device for p in list_ports.comports()}
-    ser = _open_serial(serial, dev)
-    _usb_jtag_serial_reset(ser)
-    dev2 = dev
+    ser, dev2 = _sync_rom(serial, list_ports, dev, before)
     _emit(f"ダウンロードモードのポート: {dev2}")
     try:
-        sync_data = b"\x07\x07\x12\x20" + b"\x55" * 32
-        last_err = None
-        for _ in range(10):
-            try:
-                ser.reset_input_buffer()
-                _esp_command(ser, esp_packet(_ESP_SYNC, sync_data), _ESP_SYNC, 1.0)
-                last_err = None
-                break
-            except Exception as e:
-                last_err = e
-                # Port may be stale after re-enumeration: reopen and retry.
-                try:
-                    ser.close()
-                except Exception:
-                    pass
-                time.sleep(1.0)
-                dev2 = _wait_port(list_ports, before - {dev}, timeout=10.0) or dev2
-                try:
-                    ser = _open_serial(serial, dev2)
-                except Exception as e2:
-                    last_err = e2
-        if last_err is not None:
-            raise IOError("ROMブートローダと同期できませんでした。"
-                          "ダウンロードモードに入れていない可能性があります。"
-                          f" ({last_err})")
         time.sleep(0.2)
         ser.reset_input_buffer()  # drain the extra SYNC replies
         for addr, seg in segments:
@@ -3979,7 +4095,7 @@ GUIDE_TEXT = """【使い方】
 機器から応答が無い場合は、「機器のリセットボタンを押してください」と案内し、残り秒数を表示しながら待ちます。案内が出たら、機器のリセットボタンを1回押してください。USBが切断されてCOM番号が変わっても、自動で追随します。
 
 【RAM UART Bridgeについて】
-無応答のESP32-S3／ESP32-C6機器では、RAM UART Bridgeを自動起動して内蔵・接続GNSSへ直接問い合わせる場合があります。ブリッジはRAM上でのみ実行され、Flashは書き換わりません。判別が終わったら機器をリセットすれば、元のファームウェアに戻ります。
+M5Stack製品（Cardputer ADV、Unit C6L、その他のESP32-S3／ESP32-C6搭載製品）では、RAM UART Bridge経由で内蔵・Grove接続GNSSへ直接問い合わせる判別を優先します。USB記述子だけでは判別できない製品でも、ROMブートローダのチップ識別（chip_id）と機器の応答を組み合わせて判別します。自動で進まない場合は、機器を選んで「ブリッジで判別」を押してください。ブリッジはRAM上でのみ実行され、Flashは書き換わりません。判別が終わったら機器をリセットすれば、元のファームウェアに戻ります。ブリッジ起動に失敗した場合は、RESETボタンを1回押して1秒待ってから再実行してください。それでも入らない場合は、BOOT（G0）ボタンを押したままRESETを押して離し、ダウンロードモードで起動してから再実行してください。
 RAM UART Bridgeはt-miuraさんの成果物を使用しています。感謝いたします。
 
 【結果の読み方】
@@ -4218,7 +4334,7 @@ def _build_gui(tk, root, port=None, label='', bridge=None,
                 buttons[name].configure(
                     state="disabled" if running else "normal")
 
-    def start_run():
+    def start_run(force_bridge=False):
         if state["running"]:
             return
         sel = device_list.curselection()
@@ -4241,7 +4357,8 @@ def _build_gui(tk, root, port=None, label='', bridge=None,
         def worker():
             blocks = []
             try:
-                code = run(port=chosen or port, label=label, bridge=bridge,
+                code = run(port=chosen or port, label=label,
+                           bridge="auto" if force_bridge else bridge,
                            show_window=False, progress=progress,
                            result_sink=blocks)
             except Exception as e:
@@ -4263,6 +4380,7 @@ def _build_gui(tk, root, port=None, label='', bridge=None,
 
     bar, buttons = _make_button_bar(tk, root, (
         ("判別を実行", start_run),
+        ("ブリッジで判別", lambda: start_run(force_bridge=True)),
         ("再検出", lambda: refresh_devices()),
         ("結果をコピー", copy_results),
         ("閉じる", root.destroy),
@@ -4388,20 +4506,46 @@ def _build_gui(tk, root, port=None, label='', bridge=None,
     return state
 
 
+_GUI_FAILURE = ""
+
+
+def decide_start_mode(no_window=False, selftest=False):
+    """引数なし実行では、まずウィンドウを開く。コンソールで自動判別
+    を始めない。コンソールのみは --no-window 明示時か、ウィンドウが
+    使えない環境で run_gui が失敗した場合だけ。"""
+    if selftest:
+        return "selftest"
+    return "console" if no_window else "window"
+
+
 def run_gui(port=None, label='', bridge=None):
-    """Open the whole-flow window. Returns an exit code, or None when
-    no window can be opened (caller falls back to console only)."""
+    """Open the whole-flow window first; identification starts only
+    when the user presses 判別を実行 in the window. Returns an exit
+    code, or None when no window can be opened (caller then, and only
+    then, falls back to console only, with the reason shown)."""
+    global _GUI_FAILURE
     try:
         import tkinter as tk
-    except Exception:
+    except Exception as e:
+        _GUI_FAILURE = f"tkinterを使えません: {e}"
         return None
     root = None
     try:
         root = tk.Tk()
         state = _build_gui(tk, root, port=port, label=label, bridge=bridge)
+        root.update_idletasks()
+        root.deiconify()
+        root.lift()
+        try:
+            root.attributes("-topmost", True)
+            root.after(600, lambda: root.attributes("-topmost", False))
+        except Exception:
+            pass
+        root.focus_force()
         root.mainloop()
         return state.get("exit_code", 0)
-    except Exception:
+    except Exception as e:
+        _GUI_FAILURE = str(e)
         try:
             if root is not None:
                 root.destroy()
@@ -4451,10 +4595,24 @@ def run(port=None, label='', bridge=None, show_window=True,
                              "詳細:\n  対象ポートがありません。"
                              "モジュールをUSBでつないでください")
         return finish(1)
+    bridged_ports = set()
     if bridge:
+        # bridge="auto": window-selected bridge discrimination for
+        # M5Stack / ESP32-S3 / ESP32-C6 products whose USB descriptor
+        # alone does not identify them; chip_id picks the bridge.
         _emit("進行状況: RAM UART Bridgeを起動しています")
         try:
-            targets = [start_bridge(serial, list_ports, targets[0], bridge)]
+            if bridge == "auto":
+                new_dev = start_bridge_auto(
+                    serial, list_ports, targets[0], infos.get(targets[0]))
+                if new_dev is None:
+                    raise IOError("ブリッジ対象チップとして"
+                                  "判別できませんでした")
+                targets = [new_dev]
+            else:
+                targets = [start_bridge(serial, list_ports,
+                                        targets[0], bridge)]
+            bridged_ports.add(targets[0])
         except Exception as e:
             _emit(f"ブリッジ起動に失敗しました: {e}")
             _emit("機器をリセットすれば元のファームウェアで起動します")
@@ -4463,7 +4621,6 @@ def run(port=None, label='', bridge=None, show_window=True,
                 f"  ブリッジ起動に失敗しました: {e}\n"
                 "  機器をリセットすれば元のファームウェアで起動します")
             return finish(1)
-    bridged_ports = set()
     while targets:
         dev = targets.pop(0)
         _emit(f"\n=== {dev} ===")
@@ -4476,6 +4633,7 @@ def run(port=None, label='', bridge=None, show_window=True,
         api_info = {}
         console_info = {}
         auto_bridge = False
+        pre_bridge = None   # evidence before bridge, for fallback
         paths = []          # generic identification paths actually tried
         all_data = b""      # evidence across bauds, for the raw log
         kept_console = {}   # first unidentified console reply, if any
@@ -4521,7 +4679,10 @@ def run(port=None, label='', bridge=None, show_window=True,
                         data += console_raw
                     if console_info and not kept_console:
                         kept_console = console_info
-                if baud == 115200 and bridge is None and dev not in bridged_ports:
+                if baud == 115200 and bridge is None and dev not in bridged_ports \
+                        and not data.strip():
+                    # Silent device: bridge immediately, as before, so
+                    # no pointless reset prompt / GNSS binary is sent.
                     auto, reason = should_auto_bridge(
                         infos.get(dev), data, api_info, console_info)
                     _emit(f"ブリッジ自動判別: {reason}")
@@ -4591,6 +4752,26 @@ def run(port=None, label='', bridge=None, show_window=True,
                 model, l1s_seen = parse_meshtastic_log(data)
                 ic, sw = parse_txt(data)
                 all_data += data
+                if baud == 115200 and bridge is None and dev not in bridged_ports:
+                    # M5Stack bridge targets are judged through the
+                    # bridge first, even when a console / API reply
+                    # already named the device; unidentified Espressif
+                    # devices go to chip_id bridge discrimination too.
+                    # Only direct GNSS evidence (MON-VER, $GPTXT IC/SW)
+                    # stops the bridge here. Pre-bridge evidence is
+                    # kept so a bridge failure falls back to it instead
+                    # of dropping a known verdict to grade E.
+                    if not (mon_ver or ic or sw):
+                        auto, reason = should_auto_bridge(
+                            infos.get(dev), data, api_info, console_info)
+                        _emit(f"ブリッジ自動判別: {reason}")
+                        if auto:
+                            _emit("進行状況: RAM UART Bridgeを自動起動します")
+                            auto_bridge = True
+                            pre_bridge = (proto, systems, mon_ver, model,
+                                          l1s_seen, ic, sw, api_info,
+                                          console_info)
+                            break
                 if (not identification_meaningful(
                         proto, mon_ver, model, l1s_seen, ic, sw,
                         api_info, console_info)
@@ -4614,17 +4795,32 @@ def run(port=None, label='', bridge=None, show_window=True,
             except Exception as e:
                 _emit(f"ブリッジ自動起動に失敗しました: {e}")
                 _emit("機器をリセットすれば元のファームウェアで起動します")
+                # Fall back to the pre-bridge evidence: a bridge
+                # failure must not drop a known verdict to grade E.
+                if pre_bridge:
+                    (p_proto, p_systems, p_mon, p_model, p_l1s,
+                     p_ic, p_sw, p_api, p_console) = pre_bridge
+                    block = judge(
+                        db, p_proto, p_systems, p_mon, p_model, p_l1s,
+                        p_ic, p_sw, hw_model=(p_api or {}).get("hw_model"),
+                        console=p_console or kept_console or None,
+                        device_name=f"{usb_name} ({usb_how})")
+                else:
+                    block = judge(db, "不明", [], {},
+                                  console=kept_console or None,
+                                  device_name=f"{usb_name} ({usb_how})")
                 result_blocks.append(
-                    "判定: 判定不能 [等級E]\n詳細:\n"
+                    block + "\n詳細:\n"
                     f"  ブリッジ自動起動に失敗しました: {e}\n"
                     "  機器をリセットすれば元のファームウェアで起動します")
                 return finish(1)
             if new_dev is None:
                 _emit("チップ照合: 特定できず。L1S等級は E (判定不能)")
+                block = judge(db, "不明", [], {}, console=kept_console or None,
+                              device_name=f"{usb_name} ({usb_how})")
                 result_blocks.append(
-                    "判定: 判定不能 [等級E]\n"
-                    f"機器: {usb_name} ({usb_how})\n"
-                    "チップ: 特定できず")
+                    block + "\n詳細:\n"
+                    "  ブリッジ対象チップとして判別できませんでした")
                 continue
             bridged_ports.add(new_dev)
             targets.insert(0, new_dev)
@@ -5040,11 +5236,34 @@ def selftest():
     auto, _r = should_auto_bridge(_NrfInfo(), b"\x94\xc3xx",
                                   {"hw_model": 71}, {})
     assert not auto, _r
+    # M5Stack bridge targets (Cardputer ADV 112 / Unit C6L 111):
+    # bridge first, even when the API already named the device
     auto, _r = should_auto_bridge(_EspInfo(), b"", {"hw_model": 112}, {})
+    assert auto, _r
+    auto, _r = should_auto_bridge(_EspInfo(), b"", {"hw_model": 111}, {})
+    assert auto, _r
+    # StickS3 (121): no built-in GNSS, not a bridge target
+    auto, _r = should_auto_bridge(_EspInfo(), b"", {"hw_model": 121}, {})
     assert not auto, _r
-    # console firmware (StickS3 Bruce): never bridge
+    # console firmware identified (StickS3 Bruce): never bridge
     auto, _r = should_auto_bridge(_EspInfo(), b"COMMAND: help",
                                   {}, {"device": {"name": "StickS3"}})
+    assert not auto, _r
+    # console answered but nothing identified (Launcher console on an
+    # Espressif device, 2026-12-14 18:42): bridge by chip_id. A
+    # console reply alone, or a firmware name alone, must not stop it.
+    auto, _r = should_auto_bridge(
+        _EspInfo(), b"ERR unknown command, type 'help' for command list\r\n"
+                   b"Launcher 2.9.1\r\n", {},
+        {"text": "Launcher 2.9.1", "device": None, "chip_id": None,
+         "firmware": "Launcher 2.9.1"})
+    assert auto, _r
+    # same reply on a non-Espressif device: never bridge
+    auto, _r = should_auto_bridge(_NrfInfo(), b"Launcher 2.9.1\r\n", {}, {})
+    assert not auto, _r
+    # console identified a chip / L1S: never bridge
+    auto, _r = should_auto_bridge(_EspInfo(), b"AT6668\r\n", {},
+                                  {"chip_id": "casic_at6668"})
     assert not auto, _r
     # direct GNSS data: never bridge
     auto, _r = should_auto_bridge(_EspInfo(), nmea, {}, {})
@@ -5053,6 +5272,223 @@ def selftest():
     auto, _r = should_auto_bridge(_NrfInfo(), b"", {}, {})
     assert not auto, _r
     print("ブリッジ自動判別: OK")
+    # ROM SYNC retry (2026-12-14 18:49, Launcher console): the reset
+    # sequence must be sent again on every attempt, on the same open
+    # port. Reopening without a reset boots the normal firmware and
+    # SYNC is never answered -- that was the failure.
+    class _FakeRom:
+        # Answers SYNC only after the bootloader reset sequence has
+        # been sent twice (first reset missed, as on real hardware).
+        instances = []
+        def __init__(self):
+            self.port = None; self.baudrate = None
+            self.timeout = 0.5; self.write_timeout = 5
+            self._dtr = False; self._rts = False
+            self.resets = 0; self._pending = b""; self.closed = False
+            _FakeRom.instances.append(self)
+        @property
+        def dtr(self):
+            return self._dtr
+        @dtr.setter
+        def dtr(self, v):
+            if v and not self._dtr:
+                self.resets += 1  # download-mode flag step
+            self._dtr = bool(v)
+        @property
+        def rts(self):
+            return self._rts
+        @rts.setter
+        def rts(self, v):
+            self._rts = bool(v)
+        def open(self):
+            pass
+        def close(self):
+            self.closed = True
+        def reset_input_buffer(self):
+            self._pending = b""
+        def write(self, data):
+            if self.resets >= 2 and b"\x08" in data:
+                resp = struct.pack("<BBHI", 0x01, _ESP_SYNC, 4, 0) \
+                    + b"\x00\x00\x00\x00"
+                self._pending += slip_encode(resp)
+            return len(data)
+        def read(self, n):
+            out, self._pending = self._pending[:n], self._pending[n:]
+            return out
+    class _FakeSerialMod:
+        Serial = _FakeRom
+    class _FakePorts:
+        @staticmethod
+        def comports():
+            class _P:
+                device = "COM12"
+            return [_P()]
+    _ser, _dev = _sync_rom(_FakeSerialMod, _FakePorts, "COM12", {"COM12"})
+    assert _dev == "COM12" and _ser.resets >= 2, (_dev, _ser.resets)
+    assert len(_FakeRom.instances) == 1, \
+        "SYNC retry must stay on the same open port"
+    _ser.close()
+    # A device that never answers: failure message must carry the
+    # physical-button guidance shown in the window.
+    class _FakeDead(_FakeRom):
+        def write(self, data):
+            return len(data)
+    class _FakeDeadMod:
+        Serial = _FakeDead
+    try:
+        _sync_rom(_FakeDeadMod, _FakePorts, "COM12", {"COM12"})
+        raise AssertionError("dead device must not sync")
+    except IOError as _e:
+        assert "RESETボタンを1回押して" in str(_e), _e
+        assert "BOOT" in str(_e), _e
+    print("ROM同期の再試行・失敗時案内: OK")
+    # --- Regression: every module path, every change (2026-12-14) ---
+    # 1. T1000-E Meshtastic API -> AG3335, grade A; no bridge
+    out = judge(db, "不明", [], {}, hw_model=71)
+    assert "T1000-E" in out and "AG3335" in out and "等級A" in out, out
+    assert not should_auto_bridge(_NrfInfo(), b"", {"hw_model": 71}, {})[0]
+    # 2. T-Echo Meshtastic API -> L76K, grade D; no bridge
+    out = judge(db, "不明", [], {}, hw_model=7)
+    assert "T-Echo" in out and "L76K" in out and "等級D" in out, out
+    assert not should_auto_bridge(_NrfInfo(), b"", {"hw_model": 7}, {})[0]
+    # 3. Unit C6L API + attached GNSS log probe L76K -> grade D;
+    #    M5Stack product, so the bridge path is preferred (direct
+    #    Grove GNSS query, same L76K grade D verdict)
+    out = judge(db, "Meshtasticログ", [], {}, model="L76K", hw_model=111)
+    assert "Unit C6L" in out and "L76K" in out and "等級D" in out, out
+    assert should_auto_bridge(_EspInfo(), b"", {"hw_model": 111}, {})[0]
+    # 4. StickS3 Bruce console -> device only, grade E; no bridge
+    binfo2 = parse_console_text(db, "Bruce v1.16.1\r\nStickS3 ready\r\n")
+    assert binfo2["firmware"] == "Bruce 1.16.1", binfo2
+    out = judge(db, "不明", [], {}, console=binfo2)
+    assert "StickS3" in out and "等級E" in out and "Bruce 1.16.1" in out, out
+    assert not should_auto_bridge(_EspInfo(), b"Bruce v1.16.1", {}, binfo2)[0]
+    # 5. SPRESENSE console satellite block -> grade A; CP210x, no bridge
+    spinfo = parse_console_text(
+        db, "-------- Satellite status --------\r\n"
+            "Visible: 0  Used for position: 0\r\n"
+            "GPS=0 GLONASS=0 SBAS=0 QZSS-L1CA=0 QZSS-L1S=0 BeiDou=0 Galileo=0\r\n"
+            "Used systems: none\r\n>> last L1S frame: none yet\r\n")
+    out = judge(db, "不明", [], {}, console=spinfo)
+    assert "等級A" in out and "QZSS-L1S=0" in out, out
+    class _CpInfo:
+        product = None; manufacturer = "Silicon Labs"
+        vid = 0x10C4; pid = 0xEA60; serial_number = "Z"
+    assert not should_auto_bridge(_CpInfo(), b"Satellite status", {}, spinfo)[0]
+    # 6. Cardputer ADV+Cap via bridge GNSS reply -> AT6668, grade B;
+    #    silent and launcher-console Espressif both reach the bridge
+    ic3, sw3 = parse_txt(b"$GPTXT,01,01,02,SW=URANUS6,V6.3.2.0*1F\r\n")
+    out = judge(db, "NMEA", ["GPS"], {}, None, False, ic3, sw3)
+    assert "AT6668" in out and "等級B" in out, out
+    assert should_auto_bridge(_EspInfo(), b"", {}, {})[0]
+    assert bridge_for_chip_id(9)[0] == "cardputer"
+    # 7. Direct NMEA / UBX / CASIC: no console text, no bridge
+    assert console_probe_mode(nmea, {}) is None
+    assert console_probe_mode(frame, {}) is None
+    assert not should_auto_bridge(_EspInfo(), nmea, {}, {})[0]
+    assert not should_auto_bridge(_EspInfo(), frame, {}, {})[0]
+    assert nmea_sentence("PCAS06,0") == b"$PCAS06,0*1B\r\n"
+    print("全モジュール回帰 (T1000-E/T-Echo/C6L/StickS3/SPRESENSE/"
+          "Cardputer/NMEA・UBX・CASIC): OK")
+    # --- Fixed real-device verdicts: never regress (2026-12-14) ---
+    # Reproductions of the actual device replies confirmed on real
+    # hardware. If any one of these verdicts changes, the change must
+    # not ship. (A grade A device suddenly coming out E is exactly
+    # the failure this guards against.)
+    _fixed = []
+    def _check(name, out, chip_part, grade):
+        assert chip_part in out, (name, out)
+        assert f"[等級{grade}]" in out.splitlines()[0] or \
+            f"[等級{grade}]" in out, (name, out)
+        _fixed.append((name, chip_part, grade))
+    # Cardputer ADV+Cap: bridge GNSS reply SW=URANUS6 -> AT6668, B
+    _ic, _sw = parse_txt(b"$GPTXT,01,01,02,SW=URANUS6,V6.3.2.0*1F\r\n")
+    _check("Cardputer ADV+Cap LoRa-1262",
+           judge(db, "NMEA", ["GPS"], {}, None, False, _ic, _sw),
+           "AT6668", "B")
+    # T1000-E: Meshtastic API hw_model=71 -> AG3335 family, A
+    _check("T1000-E", judge(db, "不明", [], {}, hw_model=71),
+           "AG3335", "A")
+    # T-Echo: Meshtastic API hw_model=7 -> L76K, D
+    _check("T-Echo", judge(db, "不明", [], {}, hw_model=7),
+           "L76K", "D")
+    # StickS3: Bruce console, no built-in GNSS -> E
+    _stick = parse_console_text(
+        db, "COMMAND: help\r\nBruce v1.16.1\r\n"
+            "These shell commands are defined internally.\r\n"
+            "WiFi Commands:\r\n"
+            "    wifi off (Disconnects Wifi)\r\n")
+    _out = judge(db, "不明", [], {}, console=_stick)
+    assert "等級E" in _out.splitlines()[0], _out
+    _fixed.append(("StickS3 (GNSS内蔵なし)", "特定できず", "E"))
+    # Unit C6L: API hw_model=111 + attached GNSS probe L76K -> D
+    _check("Unit C6L (接続GNSS)",
+           judge(db, "Meshtasticログ", [], {}, model="L76K", hw_model=111),
+           "L76K", "D")
+    # SPRESENSE: console satellite block QZSS-L1S=0 -> A
+    _spr = parse_console_text(
+        db, ">> Commands:\r\n"
+            ">>   show                list the settings\r\n"
+            ">>   status              print the satellite block once\r\n"
+            "-------- Satellite status --------\r\n"
+            "Visible: 0  Used for position: 0\r\n"
+            "GPS=0 GLONASS=0 SBAS=0 QZSS-L1CA=0 QZSS-L1S=0 BeiDou=0 Galileo=0\r\n"
+            "Used systems: none\r\n"
+            ">> last L1S frame: none yet\r\n")
+    _out = judge(db, "不明", [], {}, console=_spr)
+    assert "等級A" in _out.splitlines()[0], _out
+    _fixed.append(("SPRESENSE", "QZSS-L1S項目", "A"))
+    print("実機確認済み判定の固定値 (全件一致):")
+    for _name, _chip, _grade in _fixed:
+        print(f"  {_name}: {_chip} / 等級{_grade}")
+    # Launcher-style console: guidance-only help is resent, the list
+    # is then parsed generically, firmware name is shown, and an
+    # unidentified result carries reply text + next check for window.
+    class _LauncherSer:
+        timeout = 0.5
+        def __init__(self):
+            self.writes = []; self.pending = b""; self.help_count = 0
+        def write(self, data):
+            self.writes.append(data)
+            cmd = data.decode().strip()
+            if cmd == "help":
+                self.help_count += 1
+                self.pending = (
+                    b"ERR unknown command, type 'help' for command list\r\n"
+                    if self.help_count == 1 else
+                    b"Commands: status, gps, version\r\n")
+            elif cmd == "status":
+                self.pending = b"Launcher 2.9.1\r\n"
+            elif cmd == "gps":
+                self.pending = b"no fix\r\n"
+            elif cmd == "version":
+                self.pending = b"Launcher 2.9.1\r\n"
+            else:
+                self.pending = b"ERR unknown command, type 'help' for command list\r\n"
+            return len(data)
+        def read(self, n):
+            out, self.pending = self.pending, b""
+            return out
+    lser = _LauncherSer()
+    linfo, _lraw = console_probe(lser, db)
+    sent_cmds = [w.decode().strip() for w in lser.writes if w.strip()]
+    assert sent_cmds[:2] == ["help", "help"], sent_cmds
+    assert "status" in sent_cmds and "gps" in sent_cmds, sent_cmds
+    assert linfo["firmware"] == "Launcher 2.9.1", linfo
+    assert not console_identified(linfo), linfo  # firmware alone != ID
+    out = judge(db, "不明", [], {}, console=linfo,
+                device_name="Espressif USB Serial/JTAG接続の機器")
+    assert "等級E" in out and "Launcher 2.9.1" in out, out
+    assert "コンソール応答文:" in out and "次に取るべき確認:" in out, out
+    parsed = parse_result_block(out)
+    assert any("Launcher 2.9.1" in r for r in parsed["rest"]), parsed
+    assert any("次に取るべき確認" in r for r in parsed["rest"]), parsed
+    assert extract_firmware_name("Firmware: Foo Bar 1.2.3") == "Foo Bar 1.2.3"
+    assert extract_firmware_name("Visible: 0") is None
+    assert decide_start_mode(False, False) == "window"
+    assert decide_start_mode(True, False) == "console"
+    assert decide_start_mode(False, True) == "selftest"
+    print("Launcher型コンソール/ウィンドウ優先起動: OK")
     # Window display: conclusion parsing and dynamic button row.
     # The window itself needs a screen, so only the pure parts are
     # checked here; an empty result never opens a window.
@@ -5113,13 +5549,15 @@ if __name__ == "__main__":
                          "(通常は引数なしでウィンドウが開く)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
-    if args.selftest:
+    mode = decide_start_mode(args.no_window, args.selftest)
+    if mode == "selftest":
         sys.exit(selftest())
-    if not args.no_window:
-        # Whole flow in the window: USB list, start, progress,
-        # guidance and result. Console output is kept as well.
+    if mode == "window":
+        # Window first, always. Identification does not start in the
+        # console; it starts from the window's 判別を実行 button.
         code = run_gui(args.port, args.label, args.bridge)
         if code is not None:
             sys.exit(code)
-        print("ウィンドウ表示は使えないため、コンソールのみで実行します")
+        print("ウィンドウ表示は使えないため、コンソールのみで実行します"
+              + (f"（理由: {_GUI_FAILURE}）" if _GUI_FAILURE else ""))
     sys.exit(run(args.port, args.label, args.bridge, show_window=False))

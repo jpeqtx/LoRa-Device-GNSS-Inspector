@@ -115,7 +115,7 @@ Meshtasticファームウェアの場合も、同じ引数なし実行でAPI特�
 
 | 機器 | 機器自体のGNSS | 接続モジュールのGNSS | 判定 |
 | --- | --- | --- | --- |
-| M5Stack Cardputer ADV＋Cap LoRa-1262 | 本体には内蔵なし。Cap LoRa-1262にAT6668内蔵 | — | 等級B（Cap内蔵GNSSの判定） |
+| M5Stack Cardputer ADV＋Cap LoRa-1262 | 本体には内蔵なし。Cap LoRa-1262にAT6668内蔵 | — | 等級B（Cap内蔵GNSSの判定。Launcher稼働中でもブリッジ経由でAT6668と判別、2026年12月14日確認） |
 | Seeed SenseCAP T1000-E | AG3335系内蔵 | — | 等級A |
 | LilyGo T-Echo | L76K内蔵 | — | 等級D |
 | M5Stack StickS3 | 内蔵なし | 接続なし | 等級E（GNSS自体が無いため判定不能） |
