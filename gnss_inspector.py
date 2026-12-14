@@ -668,6 +668,7 @@ def console_identified(info) -> bool:
     generic paths (GNSS queries, baud scan, auto-bridge)."""
     return bool(info and (info.get("device") or info.get("chip_id")
                           or info.get("l1s_trace")
+                          or info.get("l1s_support")
                           or info.get("gnss_receiver")))
 
 
@@ -759,6 +760,7 @@ def parse_console_text(db, text: str) -> dict:
     nothing is guessed."""
     info = {"text": text, "device": None, "chip_id": None,
             "chip_name": None, "gnss_lines": [], "l1s_trace": False,
+            "l1s_support": False, "l1s_evidence": [],
             "gnss_receiver": False, "signals": [], "satellite_lines": []}
     # Generic L1S reception traces in the device's own output: an actual
     # QZQSM sentence, or L1S / DC Report mentioned as received/tracked.
@@ -767,6 +769,29 @@ def parse_console_text(db, text: str) -> dict:
                  r"C/N|dB|satellite)|災危通報[^\n]{0,20}(受信|received)",
                  text, re.I):
         info["l1s_trace"] = True
+    # L1S support shown by the device's own status output: an L1S
+    # signal item with a count (even 0 -- the item itself shows the
+    # receiver handles L1S), or an L1S frame reception-state line
+    # (even "none yet" -- it shows a reception/decoding mechanism).
+    # Help descriptions mentioning L1S do not count.
+    for line in text.splitlines():
+        s = line.strip().lstrip(">#").strip()
+        if not s:
+            continue
+        if re.match(r"^\S+\s+-\s+", s) or \
+                re.match(r"^\S+(?:\s+\S+){0,2}\s{2,}\S", s) or \
+                re.search(r"\b(print|show|list|display)\b.{0,30}"
+                          r"\b(satellite|block|l1s)\b", s, re.I):
+            continue  # help / command-list description, not status data
+        if re.search(r"\bQZSS\s*[- ]\s*L1S\s*[:=]\s*\d+|"
+                     r"(?<![A-Z0-9])L1S\s*[:=]\s*\d+|"
+                     r"\blast\s+L1S\s+frame\s*[:=]|"
+                     r"\bL1S\s+frame\s*[:=]\s*\S+|"
+                     r"L1S\s*フレーム[^\n]{0,20}(受信|最終|状態|[:：])",
+                     s, re.I):
+            info["l1s_support"] = True
+            if s[:160] not in info["l1s_evidence"]:
+                info["l1s_evidence"].append(s[:160])
     low = text.lower()
     for key, name_part in _CONSOLE_DEVICE_KEYS:
         if key in low:
@@ -808,8 +833,9 @@ def parse_console_text(db, text: str) -> dict:
         if not s:
             continue
         upper_line = s.upper()
-        if re.search(r"\b(print|show|list|display)\b.{0,30}\b(satellite|block)\b",
-                     s, re.I):
+        if re.search(r"\b(print|show|list|display)\b.{0,30}"
+                     r"\b(satellite|block|l1s|frame)\b", s, re.I) or \
+                re.match(r"^\S+\s+-\s+", s):
             continue  # help description, not satellite data
         is_header = bool(re.search(
             r"\b(PRN|SV|ELEV|AZIM|SNR|C/N0?|SIGNAL|TRACK)\b", upper_line)) \
@@ -821,7 +847,15 @@ def parse_console_text(db, text: str) -> dict:
         has_count_or_state = bool(re.search(
             r"\b\d+\s*(sat|sv|sats|satellites?|tracked|used|visible)\b|"
             r"\b(tracked|tracking|used|visible|locked|fix)\b|"
+            r"\b[A-Z][A-Z0-9/-]*\s*=\s*\d+\b|"
+            r"\b(visible|used for position)\s*[:=]\s*\d+|"
             r"(追尾|捕捉|使用中|可視)\s*[:：]?\s*\d+|\d+\s*(機|衛星)",
+            s, re.I))
+        is_status_line = bool(re.search(
+            r"^-*\s*satellite status\s*-*$|"
+            r"\bvisible\s*[:=]\s*\d+|"
+            r"\bused (for position|systems)\b|"
+            r"\blast\s+L1S\s+frame\s*[:=]|\bL1S\s+frame\s*[:=]",
             s, re.I))
         is_prn_row = bool(re.match(
             r"^(?:[GRECSJ]|QZSS|GPS)?\s?\d{1,3}\b.*\b\d+(?:\.\d+)?\b.*"
@@ -832,7 +866,8 @@ def parse_console_text(db, text: str) -> dict:
                              r"(?![A-Z0-9])", upper_line)
                    for tok in _signal_tokens)
             or len(re.findall(r"\b\d+(?:\.\d+)?\b", upper_line)) >= 4)
-        if is_header or is_prn_row or (has_constellation and has_count_or_state):
+        if is_header or is_prn_row or is_status_line or \
+                (has_constellation and has_count_or_state):
             sat_lines.append(s[:160])
             for tok in _signal_tokens:
                 if re.search(r"(?<![A-Z0-9])" + re.escape(tok) +
@@ -849,10 +884,20 @@ def parse_console_text(db, text: str) -> dict:
         if "L5S" in signals and "L5" in signals:
             signals.remove("L5")
         info["signals"] = signals
-        # L1S named inside actual satellite data (not help text) is a
-        # reception trace for this unit.
+        # L1S named inside actual satellite data (not help text) shows
+        # L1S support for this unit, even with a count of 0. It is a
+        # reception trace only when actually tracked / counted > 0.
         if "L1S" in signals:
-            info["l1s_trace"] = True
+            info["l1s_support"] = True
+            for ln in sat_lines:
+                if "L1S" not in ln.upper():
+                    continue
+                if ln[:160] not in info["l1s_evidence"]:
+                    info["l1s_evidence"].append(ln[:160])
+                if re.search(r"L1S\s*[:=]\s*[1-9]\d*|"
+                             r"L1S[^\n]{0,30}\b(tracked|tracking|locked|"
+                             r"received|fix)\b", ln, re.I):
+                    info["l1s_trace"] = True
     seen = set()
     for line in text.splitlines():
         s = line.strip()
@@ -1015,13 +1060,27 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
                 sup.append(f"{sysname} {'/'.join(on)}")
         lines.append("対応信号: " + "; ".join(sup))
         lines.append(f"条件・出力経路: {l1s['raw_output']}")
-    elif console and console.get("l1s_trace"):
-        # The device's own console output shows L1S reception, even
-        # though no chip name could be matched. That is reception
-        # evidence (E2/E3), so grade A without guessing the chip.
-        lines.insert(0, "判定: L1S対応あり（受信・復号の実績あり）  [等級A]")
+    elif console and (console.get("l1s_trace")
+                      or console.get("l1s_support")):
+        # The device's own console output shows L1S reception, or an
+        # L1S signal item / L1S frame reception-state display, even
+        # though no chip name could be matched. That shows a
+        # reception/decoding mechanism (E2), so grade A without
+        # guessing the chip. A count of 0 / "none yet" still counts:
+        # the item itself is the evidence of support.
+        if console.get("l1s_trace"):
+            lines.insert(0, "判定: L1S対応あり（受信・復号の実績あり）"
+                            "  [等級A]")
+            how_l1s = "コンソール応答にL1S受信の痕跡を確認"
+        else:
+            lines.insert(0, "判定: L1S対応あり（受信・復号の仕組みを"
+                            "応答で確認）  [等級A]")
+            how_l1s = ("衛星状態にL1S信号項目／L1Sフレーム受信状態の"
+                       "表示を確認（捕捉数が0でも項目自体が対応の証拠）")
         lines.append("チップ: 特定できず（推測では埋めない）")
-        lines.append("特定方法: コンソール応答にL1S受信の痕跡を確認")
+        lines.append(f"特定方法: {how_l1s}")
+        for ev in console.get("l1s_evidence") or []:
+            lines.append(f"L1S対応の根拠 (E2): {ev}")
     else:
         unknown = ic or model
         if unknown:
@@ -4159,6 +4218,31 @@ def selftest():
     assert linfo["gnss_receiver"] and linfo["l1s_trace"], linfo
     out = judge(db, "不明", [], {}, console=linfo)
     assert "等級A" in out, out
+    # Satellite status with an L1S item at count 0 and an L1S frame
+    # state line (SPRESENSE receiver, 2026-12-14 18:27): the items
+    # themselves show L1S support, grade A, chip not guessed. This is
+    # generic status-output parsing, not device-specific code.
+    zinfo = parse_console_text(
+        db, "-------- Satellite status --------\r\n"
+            "Visible: 0  Used for position: 0\r\n"
+            "GPS=0 GLONASS=0 SBAS=0 QZSS-L1CA=0 QZSS-L1S=0 "
+            "BeiDou=0 Galileo=0\r\n"
+            "Used systems: none\r\n"
+            ">> last L1S frame: none yet\r\n")
+    assert zinfo["gnss_receiver"] and zinfo["l1s_support"], zinfo
+    assert not zinfo["l1s_trace"] and zinfo["chip_id"] is None, zinfo
+    assert "L1S" in zinfo["signals"], zinfo
+    out = judge(db, "不明", [], {}, console=zinfo)
+    assert "等級A" in out and "特定できず" in out, out
+    assert "捕捉数が0でも項目自体が対応の証拠" in out, out
+    assert "QZSS-L1S=0" in out, out
+    print("---"); print(out)
+    # Help descriptions mentioning L1S are not support evidence
+    hinfo3 = parse_console_text(
+        db, "l1s - show last L1S frame: state\r\n"
+            ">>   status  print the satellite block once\r\n")
+    assert not hinfo3["l1s_support"] and not hinfo3["l1s_trace"], hinfo3
+    assert not hinfo3["gnss_receiver"], hinfo3
     # Help description alone is not a satellite block
     hinfo2 = parse_console_text(
         db, ">>   status  print the satellite block once\r\n")
