@@ -20,7 +20,13 @@ USBシリアルで直接つないだGNSSモジュールに対して:
      生ログは gnss_inspector_日時.log へ保存し、判定の証拠として残す
 
 使い方:
-  python gnss_inspector.py                 COMポートを一覧して自動選択を試みる
+  python gnss_inspector.py                 ウィンドウが開く。USB接続機器の
+                                            一覧から選び、ウィンドウ内で
+                                            判別を実行して結果を見る
+                                            (ウィンドウが使えない環境では
+                                            コンソールのみ)
+  python gnss_inspector.py --no-window     ウィンドウを出さず
+                                            コンソールのみで表示する
   python gnss_inspector.py --port COM5
   python gnss_inspector.py                 引数なしで自動判別する。
                                             無応答のESP32-S3/C6機器は、ROM
@@ -49,6 +55,23 @@ DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 TALKER_SYSTEM = {"GP": "GPS", "GL": "GLONASS", "GA": "Galileo",
                  "GB": "BeiDou", "BD": "BeiDou", "GQ": "QZSS", "GN": "複合"}
+
+# Progress reporting: console output is always kept; when a window is
+# open, the same lines are also sent to it so the whole flow (USB
+# connection, queries, bridge start, guidance, result) is visible
+# inside the window. The callback must never break identification.
+_PROGRESS_CALLBACK = None
+
+
+def _emit(*args):
+    text = " ".join(str(a) for a in args)
+    print(text)
+    callback = _PROGRESS_CALLBACK
+    if callback is not None:
+        try:
+            callback(text)
+        except Exception:
+            pass
 
 
 def classify(data: bytes) -> str:
@@ -589,12 +612,12 @@ def meshtastic_api_probe(ser, seconds=20.0):
     info["_tx_bytes"] = len(tx)
     info["_rx_bytes"] = len(raw)
     info["_attempts"] = attempts
-    print(f"Meshtastic API: 送信 {len(tx)} bytes ({attempts}回) / "
+    _emit(f"Meshtastic API: 送信 {len(tx)} bytes ({attempts}回) / "
           f"受信 {len(raw)} bytes")
     if info.get("hw_model") is None and raw:
-        print("Meshtastic API応答の先頭 (16進): " + raw[:96].hex(" "))
+        _emit("Meshtastic API応答の先頭 (16進): " + raw[:96].hex(" "))
         text = "".join(chr(b) if 32 <= b < 127 else "." for b in raw[:160])
-        print("Meshtastic API応答の先頭 (文字): " + text)
+        _emit("Meshtastic API応答の先頭 (文字): " + text)
     return info, raw
 
 
@@ -948,7 +971,7 @@ def console_probe(ser, db, confirmed=True):
         probe_port(ser, 0.5)
     ask("help")
     if not confirmed and not raw.strip():
-        print("コンソール照会: help 送信 / 応答なし")
+        _emit("コンソール照会: help 送信 / 応答なし")
         return {}, b""
     selected = select_readonly_commands(_console_text(raw),
                                         already_sent=sent)
@@ -962,52 +985,57 @@ def console_probe(ser, db, confirmed=True):
     else:
         for cmd in ("version", "info"):
             ask(cmd)
-    print(f"コンソール照会: {' / '.join(sent)} 送信 / 受信 {len(raw)} bytes")
+    _emit(f"コンソール照会: {' / '.join(sent)} 送信 / 受信 {len(raw)} bytes")
     info = parse_console_text(db, _console_text(raw))
     info["_sent"] = sent
     return info, raw
 
 
 
-def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=None, hw_model=None, console=None):
-    lines = []
-    lines.append(f"データ形式: {proto}")
-    if systems:
-        lines.append(f"NMEAで確認したコンステレーション (E3): {', '.join(systems)}")
+def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=None, hw_model=None, console=None, device_name=None):
+    """判定結果を、結論→機器→根拠→詳細の順で短く組み立てる。
+
+    同じ行は一度だけ出す。コンソール応答文の全文は、特定できなかった
+    場合にだけ詳細として出す（特定できた場合は根拠行で足りる）。
+    """
+    evidence = []   # 根拠（機器自身の応答など）
+    detail = []     # 詳細（対応信号・条件など）
+    def add(lst, line):
+        if line and line not in lst:
+            lst.append(line)
     chip, how = (None, "")
+    device = device_name
     if proto == "UBX" or mon_ver:
         chip, how = match_chip(db, mon_ver, proto)
     if chip is None and model:
         chip_id = MODEL_TO_CHIP.get(model.split("/")[0])
         if chip_id:
             chip = next(c for c in db["chips"] if c["id"] == chip_id)
-            how = f"Meshtastic USBシリアルログのGNSSプローブ結果 ({model})"
+            how = f"MeshtasticログのGNSSプローブ結果 ({model})"
         else:
-            lines.append(f"GNSSモデル検出 (E2): {model} - データベース未収録のため等級E")
+            add(evidence, f"GNSSモデル {model} を検出（データベース未収録）")
     if l1s_seen:
-        lines.append("L1S受信の痕跡をログで確認 (E3): この個体で実際にL1Sを受信しています")
+        add(evidence, "ログにL1S受信の痕跡あり（この個体で実際に受信）")
     if ic or sw:
-        lines.append("機器自身の応答 (E2): " +
-                     (f"IC={ic} " if ic else "") + (f"SW={sw}" if sw else ""))
+        add(evidence, "機器の応答: " + (f"IC={ic} " if ic else "")
+            + (f"SW={sw}" if sw else ""))
         ic_chip, ic_how = chip_from_ic(db, ic or sw)
         if ic_chip and chip is None:
             chip, how = ic_chip, ic_how
     hw_device = None
     if hw_model is not None:
         hw_name = HARDWARE_MODELS.get(hw_model, f"HardwareModel {hw_model}")
-        lines.append(f"Meshtastic API機器特定 (E2): {hw_name} (HardwareModel={hw_model})")
+        device = f"{hw_name} (Meshtastic APIで特定)"
         hw_device = next((d for d in db.get("devices", [])
                           if d.get("hw_model") == hw_model), None)
         if chip is None and hw_device is not None and hw_device.get("chip"):
             chip = next((c for c in db["chips"] if c["id"] == hw_device["chip"]), None)
             if chip:
                 how = f"Meshtastic APIの機器特定 ({hw_name}) から搭載チップ対応表"
-        if chip is None:
-            lines.append("機器名は特定できたがチップ対応は未確認")
     if console:
         dev = console.get("device")
         if dev is not None:
-            lines.append(f"機器名 (コンソール応答 E2): {dev['name']}")
+            device = f"{dev['name']} (コンソール応答で特定)"
             if chip is None and dev.get("chip"):
                 chip = next((c for c in db["chips"] if c["id"] == dev["chip"]), None)
                 if chip:
@@ -1018,28 +1046,23 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
             if chip:
                 how = f"コンソール応答にチップ名 {console.get('chip_name')} を確認"
         if console.get("gnss_receiver"):
-            lines.append("GNSS受信機であることをコンソール応答で確認 (E2)")
+            add(evidence, "GNSS受信機であることをコンソール応答で確認")
             if console.get("signals"):
-                lines.append("コンソール応答で確認した信号種: " +
-                             ", ".join(console["signals"]))
-            if console.get("satellite_lines"):
-                lines.append("衛星ブロック (E2):")
-                lines.extend("  " + s for s in console["satellite_lines"])
-        if console.get("gnss_lines"):
-            lines.append("GNSS関連のコンソール行 (E2):")
-            lines.extend("  " + s for s in console["gnss_lines"])
-        if chip is None and dev is not None:
-            lines.append("機器名は特定できたがチップ対応は未確認")
-        text = (console.get("text") or "").strip()
-        if text:
-            lines.append("コンソール応答文:")
-            shown = [s.rstrip() for s in text.splitlines() if s.strip()]
-            lines.extend("  " + s[:160] for s in shown[:30])
-            if len(shown) > 30:
-                lines.append(f"  ... (以下 {len(shown) - 30} 行は生ログ参照)")
+                add(detail, "応答で確認した信号種: "
+                    + ", ".join(console["signals"]))
+            for sline in console.get("satellite_lines") or []:
+                add(evidence, sline)
+        for ev in console.get("l1s_evidence") or []:
+            add(evidence, ev)
+    if systems:
+        add(detail, f"NMEAで確認した衛星系: {', '.join(systems)}")
     if mon_ver:
-        lines.append(f"MON-VER (E2): sw={mon_ver.get('sw')} hw={mon_ver.get('hw')} "
-                     f"ext={mon_ver.get('ext')}")
+        add(evidence, f"MON-VER応答: sw={mon_ver.get('sw')} "
+                      f"hw={mon_ver.get('hw')} ext={mon_ver.get('ext')}")
+    if proto and proto != "不明":
+        add(detail, f"データ形式: {proto}")
+
+    lines = []
     if chip:
         l1s = chip["l1s"]
         grade = l1s["grade_ceiling"]
@@ -1050,55 +1073,94 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
             "D": "L1S対応なし",
             "E": "判定不能",
         }.get(grade, "判定不能")
-        lines.insert(0, f"判定: {verdict}  [等級{grade}]")
+        lines.append(f"判定: {verdict} [等級{grade}]")
+        if device:
+            lines.append(f"機器: {device}")
         lines.append(f"チップ: {chip['name']}")
-        lines.append(f"特定方法: {how}")
         sup = []
         for sysname, ss in chip["signals"].items():
             on = [k for k, v in ss.items() if v is True]
             if on:
                 sup.append(f"{sysname} {'/'.join(on)}")
-        lines.append("対応信号: " + "; ".join(sup))
-        lines.append(f"条件・出力経路: {l1s['raw_output']}")
+        if sup:
+            add(detail, "対応信号: " + "; ".join(sup))
+        if l1s.get("raw_output"):
+            add(detail, f"条件・出力経路: {l1s['raw_output']}")
+        if how:
+            add(detail, f"特定方法: {how}")
     elif console and (console.get("l1s_trace")
                       or console.get("l1s_support")):
-        # The device's own console output shows L1S reception, or an
-        # L1S signal item / L1S frame reception-state display, even
-        # though no chip name could be matched. That shows a
-        # reception/decoding mechanism (E2), so grade A without
-        # guessing the chip. A count of 0 / "none yet" still counts:
-        # the item itself is the evidence of support.
         if console.get("l1s_trace"):
-            lines.insert(0, "判定: L1S対応あり（受信・復号の実績あり）"
-                            "  [等級A]")
+            lines.append("判定: L1S対応あり（受信・復号の実績あり）[等級A]")
             how_l1s = "コンソール応答にL1S受信の痕跡を確認"
         else:
-            lines.insert(0, "判定: L1S対応あり（受信・復号の仕組みを"
-                            "応答で確認）  [等級A]")
+            lines.append("判定: L1S対応あり（受信・復号の仕組みを"
+                         "応答で確認）[等級A]")
             how_l1s = ("衛星状態にL1S信号項目／L1Sフレーム受信状態の"
                        "表示を確認（捕捉数が0でも項目自体が対応の証拠）")
+        if device:
+            lines.append(f"機器: {device}")
         lines.append("チップ: 特定できず（推測では埋めない）")
-        lines.append(f"特定方法: {how_l1s}")
-        for ev in console.get("l1s_evidence") or []:
-            lines.append(f"L1S対応の根拠 (E2): {ev}")
+        add(detail, f"特定方法: {how_l1s}")
     else:
+        lines.append("判定: 判定不能 [等級E]")
+        if device:
+            lines.append(f"機器: {device}")
         unknown = ic or model
         if unknown:
-            lines.append(f"チップ照合: 未収録チップ '{unknown}' を機器応答で検出。"
-                         "L1S等級は E (判定不能、対応なしではない)")
-            lines.append("次に取るべき確認: そのチップのデータシートでL1S対応と"
-                         "生データ出力を確認し、chip_db.jsonへ1件追加すれば以後は自動判定できる")
+            lines.append(f"チップ: 未収録チップ '{unknown}' を検出"
+                         "（対応なしではない）")
+            add(detail, "次に取るべき確認: そのチップのデータシートで"
+                        "L1S対応と生データ出力を確認")
         elif console and console.get("gnss_receiver"):
-            lines.append("チップ照合: GNSS受信機であることは確認できたが、"
-                         "チップは特定できず。L1Sの痕跡も応答に無いため"
-                         "等級は付けない。L1S等級は E (判定不能)")
-            lines.append("次に取るべき確認: 上のコンソール応答文と衛星ブロック、"
-                         "基板・モジュールの型番表記")
+            lines.append("チップ: 特定できず（GNSS受信機であることは"
+                         "確認できたが、L1Sの痕跡が応答に無いため"
+                         "等級は付けない）")
+            add(detail, "次に取るべき確認: 下のコンソール応答文、"
+                        "基板・モジュールの型番表記")
+        elif device and (hw_model is not None
+                         or (console and console.get("device"))):
+            lines.append("チップ: チップ対応は未確認")
+            add(detail, "次に取るべき確認: 基板・モジュールの型番表記")
         else:
-            lines.append("チップ照合: 特定できず。L1S等級は E (判定不能)")
-            lines.append("次に取るべき確認: 基板・モジュールの型番表記、MON-VER応答の有無")
+            lines.append("チップ: 特定できず")
+            add(detail, "次に取るべき確認: 基板・モジュールの型番表記、"
+                        "MON-VER応答の有無")
+    # 根拠は重複を除いて最大6行まで
+    seen = set(lines)
+    ev_lines = []
+    for e in evidence:
+        if e not in seen and e not in ev_lines:
+            ev_lines.append(e)
+    if ev_lines:
+        lines.append("根拠:")
+        lines.extend("  " + e for e in ev_lines[:6])
+        if len(ev_lines) > 6:
+            lines.append(f"  ...（他{len(ev_lines) - 6}行は生ログ参照）")
+    det_lines = [d for d in detail if d not in seen]
+    if det_lines:
+        lines.append("詳細:")
+        lines.extend("  " + d for d in det_lines)
+    # コンソール応答文は、特定できなかった場合だけ出す
+    identified = chip is not None or bool(
+        console and (console.get("l1s_trace") or console.get("l1s_support")))
+    if console and not identified:
+        text = (console.get("text") or "").strip()
+        if text:
+            shown = []
+            seen2 = {e.lstrip('> ').strip() for e in ev_lines}
+            for raw_line in text.splitlines():
+                t = raw_line.strip()
+                key = t.lstrip('> ').strip()
+                if t and key not in seen2:
+                    seen2.add(key)
+                    shown.append(t[:160])
+            if shown:
+                lines.append("コンソール応答文:")
+                lines.extend("  " + t for t in shown[:15])
+                if len(shown) > 15:
+                    lines.append(f"  ...（以下{len(shown) - 15}行は生ログ参照）")
     return "\n".join(lines)
-
 
 def safe_write(ser, data):
     if ser is None:
@@ -1165,7 +1227,13 @@ def capture_reset_output(serial, list_ports, dev, baud, seconds=15.0):
     ser = None
     last_data = None
     end = time.time() + seconds
+    last_countdown = None
     while time.time() < end:
+        remaining = int(end - time.time()) + 1
+        if remaining != last_countdown and remaining >= 0:
+            last_countdown = remaining
+            _emit(f"案内: 機器のリセットボタンを押してください"
+                  f"（残り約{remaining}秒）")
         if ser is None:
             try:
                 now_infos = {p.device: p for p in list_ports.comports()}
@@ -3519,7 +3587,7 @@ def _download_bridge_segments(ser, name):
         for seq in range(blocks):
             chunk = seg[seq * _ESP_RAM_BLOCK:(seq + 1) * _ESP_RAM_BLOCK]
             _esp_command(ser, esp_mem_data_packet(seq, chunk), _ESP_MEM_DATA)
-        print(f"  セグメント 0x{addr:08X} へ {len(seg)} bytes 転送済み")
+        _emit(f"  セグメント 0x{addr:08X} へ {len(seg)} bytes 転送済み")
     ser.write(esp_mem_end_packet(entry))
     try:
         _esp_read_response(ser, _ESP_MEM_END, 1.0)
@@ -3584,13 +3652,13 @@ def start_bridge_auto(serial, list_ports, dev, info):
                 name, chip = fallback
                 evidence += f"、USB製品名 '{info.product}' で判別"
         if name is None:
-            print(f"自動判別: ブリッジ対象ではありません ({evidence})")
+            _emit(f"自動判別: ブリッジ対象ではありません ({evidence})")
             _hard_reset_back(ser)
             return None
-        print(f"自動判別: {chip} と判別しました ({evidence})")
-        print("RAM UART Bridge: t-miuraさんの成果物を使用しています。"
+        _emit(f"自動判別: {chip} と判別しました ({evidence})")
+        _emit("RAM UART Bridge: t-miuraさんの成果物を使用しています。"
               "感謝いたします。")
-        print(f"RAM UART Bridge ({name}) を自動起動します。"
+        _emit(f"RAM UART Bridge ({name}) を自動起動します。"
               "Flashは書き換えません。リセットで元のファームウェアに戻ります")
         _download_bridge_segments(ser, name)
     finally:
@@ -3600,7 +3668,7 @@ def start_bridge_auto(serial, list_ports, dev, info):
             pass
     time.sleep(1.0)
     dev3 = _wait_port(list_ports, before - {dev}) or dev2
-    print(f"ブリッジ起動完了。判別に使うポート: {dev3}")
+    _emit(f"ブリッジ起動完了。判別に使うポート: {dev3}")
     return dev3
 
 
@@ -3611,14 +3679,14 @@ def start_bridge(serial, list_ports, dev, name):
     Flash/eFuse are never written; a reset restores the original firmware.
     """
     entry, segments = parse_esp_image(bridge_binary(name))
-    print("RAM UART Bridge: t-miuraさんの成果物を使用しています。感謝いたします。")
-    print(f"RAM UART Bridge ({name}) を起動します。Flashは書き換えません。"
+    _emit("RAM UART Bridge: t-miuraさんの成果物を使用しています。感謝いたします。")
+    _emit(f"RAM UART Bridge ({name}) を起動します。Flashは書き換えません。"
           "リセットで元のファームウェアに戻ります")
     before = {p.device for p in list_ports.comports()}
     ser = _open_serial(serial, dev)
     _usb_jtag_serial_reset(ser)
     dev2 = dev
-    print(f"ダウンロードモードのポート: {dev2}")
+    _emit(f"ダウンロードモードのポート: {dev2}")
     try:
         sync_data = b"\x07\x07\x12\x20" + b"\x55" * 32
         last_err = None
@@ -3655,7 +3723,7 @@ def start_bridge(serial, list_ports, dev, name):
             for seq in range(blocks):
                 chunk = seg[seq * _ESP_RAM_BLOCK:(seq + 1) * _ESP_RAM_BLOCK]
                 _esp_command(ser, esp_mem_data_packet(seq, chunk), _ESP_MEM_DATA)
-            print(f"  セグメント 0x{addr:08X} へ {len(seg)} bytes 転送済み")
+            _emit(f"  セグメント 0x{addr:08X} へ {len(seg)} bytes 転送済み")
         ser.write(esp_mem_end_packet(entry))
         try:
             _esp_read_response(ser, _ESP_MEM_END, 1.0)
@@ -3668,7 +3736,7 @@ def start_bridge(serial, list_ports, dev, name):
             pass
     time.sleep(1.0)
     dev3 = _wait_port(list_ports, before - {dev}) or dev2
-    print(f"ブリッジ起動完了。判別に使うポート: {dev3}")
+    _emit(f"ブリッジ起動完了。判別に使うポート: {dev3}")
     return dev3
 
 
@@ -3732,36 +3800,678 @@ def device_info_lines(info):
             f"シリアル番号: {val(getattr(info, 'serial_number', None))}"]
 
 
-def run(port=None, label='', bridge=None):
+def parse_result_block(text):
+    """判別結果テキストを、ウィンドウ表示用に結論と詳細へ分ける。
+
+    judge() の出力は結論（判定・機器・チップ）が先頭にあるので、
+    その3行を大きく出し、残りを根拠・詳細として出す。
+    """
+    verdict = device = chip = ""
+    rest = []
+    for line in (text or "").splitlines():
+        if not verdict and line.startswith("判定:"):
+            verdict = line[len("判定:"):].strip()
+        elif not device and line.startswith("機器:"):
+            device = line[len("機器:"):].strip()
+        elif not chip and line.startswith("チップ:"):
+            chip = line[len("チップ:"):].strip()
+        elif line.strip():
+            rest.append(line.rstrip())
+    return {"verdict": verdict or "判定不能 [等級E]",
+            "device": device, "chip": chip, "rest": rest}
+
+
+def button_row_layout(button_widths, available_width, gap=8):
+    """ボタン行の自然幅と、横スクロールが必要かどうかを返す。
+
+    狭い画面でボタンを潰して文字を縦に折り返さないため、ボタンは
+    自然幅のまま並べ、収まらない場合は横スクロールにする。
+    """
+    widths = [max(0, int(w)) for w in button_widths]
+    total = sum(widths) + gap * max(0, len(widths) - 1)
+    return {"total_width": total,
+            "scroll": total > max(0, int(available_width))}
+
+
+def show_result_window(blocks):
+    """判別結果をウィンドウで表示する（標準ライブラリのtkinterのみ）。
+
+    ウィンドウが使えない環境（tkinterなし、画面なし等）では
+    Falseを返し、呼び出し側はコンソール表示のみで終了する。
+    """
+    if not blocks:
+        return False
+    try:
+        import tkinter as tk
+    except Exception:
+        return False
+    root = None
+    try:
+        root = tk.Tk()
+        root.title("GNSS Inspector 判別結果")
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        root.geometry(f"{min(880, max(360, screen_w - 80))}x"
+                      f"{min(760, max(420, screen_h - 120))}")
+        root.minsize(320, 360)
+        root.columnconfigure(0, weight=1)
+        root.rowconfigure(1, weight=1)
+
+        tk.Label(root, text="GNSS Inspector 判別結果",
+                 font=("TkDefaultFont", 16, "bold"),
+                 anchor="w").grid(row=0, column=0, sticky="ew",
+                                  padx=16, pady=(14, 8))
+
+        # 結果カードは縦スクロールできる領域へ入れる
+        canvas = tk.Canvas(root, highlightthickness=0)
+        vsb = tk.Scrollbar(root, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        canvas.grid(row=1, column=0, sticky="nsew")
+        vsb.grid(row=1, column=1, sticky="ns")
+        inner = tk.Frame(canvas)
+        inner_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+        wrap_labels = []
+
+        for block in blocks:
+            parsed = parse_result_block(block)
+            card = tk.Frame(inner, relief="groove", borderwidth=1)
+            card.pack(fill="x", expand=True, padx=16, pady=8)
+            verdict = tk.Label(card, text=parsed["verdict"],
+                               font=("TkDefaultFont", 20, "bold"),
+                               anchor="w", justify="left")
+            verdict.pack(fill="x", padx=14, pady=(12, 4))
+            wrap_labels.append(verdict)
+            if parsed["device"]:
+                lab = tk.Label(card, text=f"機器: {parsed['device']}",
+                               font=("TkDefaultFont", 13),
+                               anchor="w", justify="left")
+                lab.pack(fill="x", padx=14, pady=2)
+                wrap_labels.append(lab)
+            if parsed["chip"]:
+                lab = tk.Label(card, text=f"チップ: {parsed['chip']}",
+                               font=("TkDefaultFont", 13),
+                               anchor="w", justify="left")
+                lab.pack(fill="x", padx=14, pady=2)
+                wrap_labels.append(lab)
+            if parsed["rest"]:
+                lab = tk.Label(card, text="\n".join(parsed["rest"]),
+                               font=("TkDefaultFont", 11),
+                               anchor="w", justify="left")
+                lab.pack(fill="x", padx=14, pady=(8, 12))
+                wrap_labels.append(lab)
+
+        def _on_inner_configure(_event=None):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+
+        def _on_canvas_configure(event):
+            canvas.itemconfigure(inner_id, width=event.width)
+            wrap = max(240, event.width - 72)
+            for lab in wrap_labels:
+                lab.configure(wraplength=wrap)
+
+        inner.bind("<Configure>", _on_inner_configure)
+        canvas.bind("<Configure>", _on_canvas_configure)
+
+        # ボタン行: 自然幅のまま並べ、収まらない幅では横スクロール。
+        # ボタンを潰して文字を縦に折り返すことはしない。
+        bar = tk.Frame(root)
+        bar.grid(row=2, column=0, columnspan=2, sticky="ew",
+                 padx=16, pady=(8, 14))
+        bar.columnconfigure(0, weight=1)
+        btn_canvas = tk.Canvas(bar, height=44, highlightthickness=0)
+        btn_canvas.grid(row=0, column=0, sticky="ew")
+        btn_hsb = tk.Scrollbar(bar, orient="horizontal",
+                               command=btn_canvas.xview)
+        btn_canvas.configure(xscrollcommand=btn_hsb.set)
+        btn_inner = tk.Frame(btn_canvas)
+        btn_canvas.create_window((0, 0), window=btn_inner, anchor="nw")
+
+        def _copy_results():
+            root.clipboard_clear()
+            root.clipboard_append("\n\n".join(blocks))
+            root.update()
+
+        for text, cmd in (("結果をコピー", _copy_results),
+                          ("閉じる", root.destroy)):
+            tk.Button(btn_inner, text=text, command=cmd,
+                      font=("TkDefaultFont", 12),
+                      padx=18, pady=6).pack(side="left", padx=(0, 8))
+
+        def _on_btn_configure(event):
+            btn_inner.update_idletasks()
+            widths = [w.winfo_reqwidth()
+                      for w in btn_inner.winfo_children()]
+            layout = button_row_layout(widths, event.width)
+            btn_canvas.configure(
+                scrollregion=(0, 0, layout["total_width"], 44))
+            if layout["scroll"]:
+                btn_hsb.grid(row=1, column=0, sticky="ew")
+            else:
+                btn_hsb.grid_remove()
+                btn_canvas.xview_moveto(0)
+
+        btn_canvas.bind("<Configure>", _on_btn_configure)
+        root.mainloop()
+        return True
+    except Exception:
+        try:
+            if root is not None:
+                root.destroy()
+        except Exception:
+            pass
+        return False
+
+
+# --- Window UI (whole flow) ------------------------------------------------
+# Everything from USB connection to the result is done in the window:
+# device list, start, progress, guidance (including "press the reset
+# button" with the remaining wait), and the result. The console output
+# is kept as well, and --no-window / a windowless environment falls
+# back to console only.
+
+GUIDE_TEXT = """【使い方】
+1. 判別したい機器を、データ通信対応のUSBケーブルでPCへ接続してください。
+2. 下の一覧に接続機器が出ます。出ない場合は「再検出」を押してください。機器を繋ぎ替えた場合も「再検出」で一覧が更新されます。
+3. 機器を選んで「判別を実行」を押してください。選ばずに実行すると、接続中の全機器を順に判別します。
+4. 進行状況と案内はこのウィンドウに表示されます。コンソールを見る必要はありません。
+
+【無応答の場合】
+機器から応答が無い場合は、「機器のリセットボタンを押してください」と案内し、残り秒数を表示しながら待ちます。案内が出たら、機器のリセットボタンを1回押してください。USBが切断されてCOM番号が変わっても、自動で追随します。
+
+【RAM UART Bridgeについて】
+無応答のESP32-S3／ESP32-C6機器では、RAM UART Bridgeを自動起動して内蔵・接続GNSSへ直接問い合わせる場合があります。ブリッジはRAM上でのみ実行され、Flashは書き換わりません。判別が終わったら機器をリセットすれば、元のファームウェアに戻ります。
+RAM UART Bridgeはt-miuraさんの成果物を使用しています。感謝いたします。
+
+【結果の読み方】
+判定の等級は次のとおりです。
+・等級A: L1S対応あり（受信・復号の実績、または受信・復号の仕組みを応答で確認）
+・等級B: L1S対応あり（条件付き。GNSS内部ファームウェアの更新や復号ソフトの用意などが必要）
+・等級C: 仕様上はL1S対応だが未検証
+・等級D: L1S対応なし
+・等級E: 判定不能（理由を表示します。推測では判定しません）
+
+【機器ごとの注意】
+ファームウェアの種類は前提にしません。Meshtastic API、コンソール照会（help一覧から読み取り専用コマンドだけを送信）、NMEA／UBX／CASIC照会、RAM UART Bridge経由のいずれかを、機器の応答に基づいて自動で試します。設定変更・送信・再起動を起こすコマンドは送りません。生ログは gnss_inspector_日時.log へ保存されます（位置座標が含まれる場合があります）。"""
+
+
+def format_usb_device(info):
+    """One-line label for the USB device list in the window."""
+    name, how = usb_device_name(info)
+    dev = getattr(info, "device", None) or "不明"
+    vid, pid = getattr(info, "vid", None), getattr(info, "pid", None)
+    vidpid = (f"{vid:04X}:{pid:04X}"
+              if vid is not None and pid is not None else "不明")
+    maker = getattr(info, "manufacturer", None) or "不明"
+    return f"{dev}  {name}  [VID:PID {vidpid} / 製造者: {maker}] ({how})"
+
+
+def list_usb_devices():
+    """[(port, label), ...] for currently connected USB serial devices.
+
+    Returns (devices, error_message). Never raises."""
+    try:
+        from serial.tools import list_ports
+    except ImportError:
+        return [], "pyserial が必要です: pip install pyserial"
+    try:
+        infos = list(list_ports.comports())
+    except Exception as e:
+        return [], f"USB接続機器の一覧を取得できませんでした: {e}"
+    return [(p.device, format_usb_device(p)) for p in infos], ""
+
+
+def choose_initial_selection(devices, port=None):
+    """Index to select first in the device list, or None."""
+    if not devices:
+        return None
+    if port:
+        for i, (dev, _label) in enumerate(devices):
+            if dev == port:
+                return i
+    return 0
+
+
+def status_from_progress(message):
+    """Short status line for the window, derived from a progress line."""
+    text = str(message).strip()
+    if not text:
+        return ""
+    if "リセットボタンを押してください" in text:
+        return "案内: 機器のリセットボタンを押してください"
+    if text.startswith("進行状況:"):
+        return text[len("進行状況:"):].strip()
+    if "RAM UART Bridge" in text and "起動" in text:
+        return "RAM UART Bridge（ブリッジ）を起動しています"
+    if "ブリッジ起動完了" in text:
+        return "ブリッジ起動が完了しました。GNSSへ照会します"
+    if text.startswith("判定:"):
+        return "判別が完了しました"
+    return ""
+
+
+def _render_result_cards(tk, parent, blocks):
+    """Render result blocks as cards into parent; returns wrap labels."""
+    wrap_labels = []
+    for widget in parent.winfo_children():
+        widget.destroy()
+    if not blocks:
+        lab = tk.Label(parent,
+                       text="まだ判別を実行していません。\n"
+                            "機器を選んで「判別を実行」を押してください。",
+                       font=("TkDefaultFont", 12),
+                       anchor="w", justify="left")
+        lab.pack(fill="x", padx=14, pady=12)
+        wrap_labels.append(lab)
+        return wrap_labels
+    for block in blocks:
+        parsed = parse_result_block(block)
+        card = tk.Frame(parent, relief="groove", borderwidth=1)
+        card.pack(fill="x", expand=True, padx=12, pady=8)
+        verdict = tk.Label(card, text=parsed["verdict"],
+                           font=("TkDefaultFont", 20, "bold"),
+                           anchor="w", justify="left")
+        verdict.pack(fill="x", padx=14, pady=(12, 4))
+        wrap_labels.append(verdict)
+        if parsed["device"]:
+            lab = tk.Label(card, text=f"機器: {parsed['device']}",
+                           font=("TkDefaultFont", 13),
+                           anchor="w", justify="left")
+            lab.pack(fill="x", padx=14, pady=2)
+            wrap_labels.append(lab)
+        if parsed["chip"]:
+            lab = tk.Label(card, text=f"チップ: {parsed['chip']}",
+                           font=("TkDefaultFont", 13),
+                           anchor="w", justify="left")
+            lab.pack(fill="x", padx=14, pady=2)
+            wrap_labels.append(lab)
+        if parsed["rest"]:
+            lab = tk.Label(card, text="\n".join(parsed["rest"]),
+                           font=("TkDefaultFont", 11),
+                           anchor="w", justify="left")
+            lab.pack(fill="x", padx=14, pady=(8, 12))
+            wrap_labels.append(lab)
+    return wrap_labels
+
+
+def _make_button_bar(tk, parent, buttons):
+    """Button row that never crushes its labels: natural width, with
+    horizontal scrolling when the window is too narrow."""
+    bar = tk.Frame(parent)
+    bar.columnconfigure(0, weight=1)
+    btn_canvas = tk.Canvas(bar, height=46, highlightthickness=0)
+    btn_canvas.grid(row=0, column=0, sticky="ew")
+    btn_hsb = tk.Scrollbar(bar, orient="horizontal",
+                           command=btn_canvas.xview)
+    btn_canvas.configure(xscrollcommand=btn_hsb.set)
+    btn_inner = tk.Frame(btn_canvas)
+    btn_canvas.create_window((0, 0), window=btn_inner, anchor="nw")
+    made = {}
+    for text, cmd in buttons:
+        btn = tk.Button(btn_inner, text=text, command=cmd,
+                        font=("TkDefaultFont", 12), padx=18, pady=6)
+        btn.pack(side="left", padx=(0, 8))
+        made[text] = btn
+
+    def _on_configure(event):
+        btn_inner.update_idletasks()
+        widths = [w.winfo_reqwidth() for w in btn_inner.winfo_children()]
+        layout = button_row_layout(widths, event.width)
+        btn_canvas.configure(scrollregion=(0, 0, layout["total_width"], 46))
+        if layout["scroll"]:
+            btn_hsb.grid(row=1, column=0, sticky="ew")
+        else:
+            btn_hsb.grid_remove()
+            btn_canvas.xview_moveto(0)
+
+    btn_canvas.bind("<Configure>", _on_configure)
+    return bar, made
+
+
+def _build_gui(tk, root, port=None, label='', bridge=None,
+               devices_override=None):
+    """Build the whole-flow window. Returns a state dict (for tests)."""
+    import queue
+    import threading
+
+    root.title("GNSS Inspector")
+    screen_w = root.winfo_screenwidth()
+    screen_h = root.winfo_screenheight()
+    root.geometry(f"{min(980, max(380, screen_w - 80))}x"
+                  f"{min(860, max(520, screen_h - 100))}")
+    root.minsize(320, 420)
+    root.columnconfigure(0, weight=1)
+    root.rowconfigure(5, weight=3)   # result area
+    root.rowconfigure(7, weight=2)   # progress log
+
+    state = {"devices": [], "running": False, "blocks": [],
+             "queue": queue.Queue(), "exit_code": 0}
+
+    tk.Label(root, text="GNSS Inspector",
+             font=("TkDefaultFont", 18, "bold"), anchor="w").grid(
+                 row=0, column=0, sticky="ew", padx=16, pady=(14, 2))
+    status_var = tk.StringVar(
+        value="機器をUSBで接続し、一覧から選んで「判別を実行」を押してください")
+    status_lab = tk.Label(root, textvariable=status_var,
+                          font=("TkDefaultFont", 13, "bold"),
+                          anchor="w", justify="left", wraplength=900)
+    status_lab.grid(row=1, column=0, sticky="ew", padx=16, pady=(2, 8))
+
+    tk.Label(root, text="USB接続機器の一覧（繋ぎ替えたら「再検出」）",
+             font=("TkDefaultFont", 12, "bold"), anchor="w").grid(
+                 row=2, column=0, sticky="ew", padx=16)
+    list_frame = tk.Frame(root)
+    list_frame.grid(row=3, column=0, sticky="ew", padx=16, pady=(2, 8))
+    list_frame.columnconfigure(0, weight=1)
+    device_list = tk.Listbox(list_frame, height=4,
+                             font=("TkDefaultFont", 11),
+                             exportselection=False)
+    device_list.grid(row=0, column=0, sticky="ew")
+    list_hsb = tk.Scrollbar(list_frame, orient="horizontal",
+                            command=device_list.xview)
+    list_hsb.grid(row=1, column=0, sticky="ew")
+    device_list.configure(xscrollcommand=list_hsb.set)
+
+    def append_log(text):
+        log_text.configure(state="normal")
+        log_text.insert("end", str(text).rstrip() + "\n")
+        log_text.see("end")
+        log_text.configure(state="disabled")
+
+    def refresh_devices(announce=True):
+        if devices_override is not None:
+            devices, error = devices_override, ""
+        else:
+            devices, error = list_usb_devices()
+        previous = None
+        sel = device_list.curselection()
+        if sel and state["devices"]:
+            previous = state["devices"][sel[0]][0]
+        state["devices"] = devices
+        device_list.delete(0, "end")
+        for _dev, text in devices:
+            device_list.insert("end", text)
+        index = choose_initial_selection(devices, previous or port)
+        if index is not None:
+            device_list.selection_set(index)
+            device_list.see(index)
+        if error:
+            status_var.set(error)
+            append_log(error)
+        elif not devices:
+            status_var.set("USB接続機器が見つかりません。機器をUSBで接続して"
+                           "「再検出」を押してください")
+            if announce:
+                append_log("USB接続機器が見つかりません。機器をUSBで接続して"
+                           "「再検出」を押してください")
+        else:
+            if announce and not state["running"]:
+                status_var.set(f"USB接続機器 {len(devices)}件。"
+                               "機器を選んで「判別を実行」を押してください")
+                append_log("USB接続機器: "
+                           + "、".join(d for d, _t in devices))
+        return devices
+
+    def set_running(running):
+        state["running"] = running
+        for name in ("判別を実行", "再検出"):
+            if name in buttons:
+                buttons[name].configure(
+                    state="disabled" if running else "normal")
+
+    def start_run():
+        if state["running"]:
+            return
+        sel = device_list.curselection()
+        chosen = (state["devices"][sel[0]][0]
+                  if sel and state["devices"] else None)
+        if not state["devices"] and not port:
+            status_var.set("USB接続機器が見つかりません。機器をUSBで接続して"
+                           "「再検出」を押してください")
+            append_log("案内: 機器をUSBで接続して「再検出」を押してください")
+            return
+        state["blocks"] = []
+        render_results()
+        set_running(True)
+        status_var.set("判別を開始します…")
+        append_log("---- 判別を開始します ----")
+
+        def progress(message):
+            state["queue"].put(("progress", str(message)))
+
+        def worker():
+            blocks = []
+            try:
+                code = run(port=chosen or port, label=label, bridge=bridge,
+                           show_window=False, progress=progress,
+                           result_sink=blocks)
+            except Exception as e:
+                blocks.append("判定: 判定不能 [等級E]\n詳細:\n"
+                              f"  判別中にエラーが発生しました: {e}")
+                code = 1
+            state["queue"].put(("done", (code, blocks)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def copy_results():
+        if state["blocks"]:
+            root.clipboard_clear()
+            root.clipboard_append("\n\n".join(state["blocks"]))
+            root.update()
+            status_var.set("結果をコピーしました")
+        else:
+            status_var.set("まだ結果がありません。先に「判別を実行」を押してください")
+
+    bar, buttons = _make_button_bar(tk, root, (
+        ("判別を実行", start_run),
+        ("再検出", lambda: refresh_devices()),
+        ("結果をコピー", copy_results),
+        ("閉じる", root.destroy),
+    ))
+    bar.grid(row=4, column=0, sticky="ew", padx=16, pady=(0, 8))
+
+    result_canvas = tk.Canvas(root, highlightthickness=0)
+    result_vsb = tk.Scrollbar(root, orient="vertical",
+                              command=result_canvas.yview)
+    result_canvas.configure(yscrollcommand=result_vsb.set)
+    result_canvas.grid(row=5, column=0, sticky="nsew", padx=(16, 0))
+    result_vsb.grid(row=5, column=1, sticky="ns")
+    result_inner = tk.Frame(result_canvas)
+    result_id = result_canvas.create_window((0, 0), window=result_inner,
+                                            anchor="nw")
+    wrap_labels = []
+
+    def render_results():
+        nonlocal wrap_labels
+        wrap_labels = _render_result_cards(tk, result_inner, state["blocks"])
+        result_inner.update_idletasks()
+        result_canvas.configure(scrollregion=result_canvas.bbox("all"))
+        width = result_canvas.winfo_width()
+        if width > 1:
+            for lab in wrap_labels:
+                lab.configure(wraplength=max(240, width - 72))
+
+    def _on_result_configure(event):
+        result_canvas.itemconfigure(result_id, width=event.width)
+        for lab in wrap_labels:
+            lab.configure(wraplength=max(240, event.width - 72))
+        result_canvas.configure(scrollregion=result_canvas.bbox("all"))
+
+    result_canvas.bind("<Configure>", _on_result_configure)
+    result_inner.bind(
+        "<Configure>",
+        lambda _e: result_canvas.configure(
+            scrollregion=result_canvas.bbox("all")))
+
+    tk.Label(root, text="進行状況・案内",
+             font=("TkDefaultFont", 12, "bold"), anchor="w").grid(
+                 row=6, column=0, sticky="ew", padx=16, pady=(8, 2))
+    log_text = tk.Text(root, height=8, font=("TkDefaultFont", 11),
+                       wrap="word", state="disabled")
+    log_text.grid(row=7, column=0, sticky="nsew", padx=(16, 0))
+    log_vsb = tk.Scrollbar(root, orient="vertical", command=log_text.yview)
+    log_vsb.grid(row=7, column=1, sticky="ns")
+    log_text.configure(yscrollcommand=log_vsb.set)
+
+    guide_frame = tk.Frame(root)
+    guide_frame.grid(row=8, column=0, columnspan=2, sticky="ew",
+                     padx=16, pady=(8, 14))
+    guide_frame.columnconfigure(0, weight=1)
+    guide_open = {"open": False}
+    guide_text = tk.Text(guide_frame, height=10,
+                         font=("TkDefaultFont", 11), wrap="word")
+    guide_text.insert("1.0", GUIDE_TEXT)
+    guide_text.configure(state="disabled")
+
+    def toggle_guide():
+        guide_open["open"] = not guide_open["open"]
+        if guide_open["open"]:
+            guide_text.grid(row=1, column=0, sticky="ew", pady=(6, 0))
+            guide_btn.configure(text="操作説明を閉じる")
+        else:
+            guide_text.grid_remove()
+            guide_btn.configure(text="操作説明を開く")
+
+    guide_btn = tk.Button(guide_frame, text="操作説明を開く",
+                          command=toggle_guide,
+                          font=("TkDefaultFont", 12), padx=18, pady=6)
+    guide_btn.grid(row=0, column=0, sticky="w")
+
+    def _on_root_configure(event):
+        if event.widget is root:
+            status_lab.configure(wraplength=max(260, event.width - 40))
+
+    root.bind("<Configure>", _on_root_configure)
+
+    def poll_queue():
+        try:
+            while True:
+                kind, payload = state["queue"].get_nowait()
+                if kind == "progress":
+                    if payload.strip():
+                        append_log(payload)
+                    status = status_from_progress(payload)
+                    if status:
+                        status_var.set(status)
+                elif kind == "done":
+                    code, blocks = payload
+                    state["exit_code"] = code
+                    state["blocks"] = blocks
+                    render_results()
+                    set_running(False)
+                    status_var.set("判別が完了しました。結果は上部に表示されています。"
+                                   "機器を繋ぎ替えたら「再検出」を押してください")
+                    append_log("---- 判別が完了しました ----")
+                    refresh_devices(announce=False)
+        except queue.Empty:
+            pass
+        root.after(120, poll_queue)
+
+    def auto_refresh():
+        if not state["running"] and devices_override is None:
+            before = [d for d, _t in state["devices"]]
+            devices, _error = list_usb_devices()
+            if [d for d, _t in devices] != before:
+                refresh_devices()
+        root.after(2000, auto_refresh)
+
+    render_results()
+    refresh_devices()
+    append_log("案内: 機器をUSBで接続し、一覧から選んで「判別を実行」を"
+               "押してください。詳しくは「操作説明を開く」を押してください")
+    root.after(120, poll_queue)
+    root.after(2000, auto_refresh)
+    state.update({"status_var": status_var, "device_list": device_list,
+                  "buttons": buttons, "log_text": log_text,
+                  "refresh_devices": refresh_devices,
+                  "start_run": start_run, "render_results": render_results,
+                  "guide_text": guide_text})
+    return state
+
+
+def run_gui(port=None, label='', bridge=None):
+    """Open the whole-flow window. Returns an exit code, or None when
+    no window can be opened (caller falls back to console only)."""
+    try:
+        import tkinter as tk
+    except Exception:
+        return None
+    root = None
+    try:
+        root = tk.Tk()
+        state = _build_gui(tk, root, port=port, label=label, bridge=bridge)
+        root.mainloop()
+        return state.get("exit_code", 0)
+    except Exception:
+        try:
+            if root is not None:
+                root.destroy()
+        except Exception:
+            pass
+        return None
+
+
+def run(port=None, label='', bridge=None, show_window=True,
+        progress=None, result_sink=None):
+    global _PROGRESS_CALLBACK
+    previous_callback = _PROGRESS_CALLBACK
+    if progress is not None:
+        _PROGRESS_CALLBACK = progress
+    result_blocks = result_sink if result_sink is not None else []
+
+    def finish(code):
+        # コンソール表示は常に出す。ウィンドウは追加表示であり、
+        # 使えない環境ではコンソールのみで終わる。
+        try:
+            if show_window and result_blocks:
+                if not show_result_window(result_blocks):
+                    _emit("ウィンドウ表示は使えないため、"
+                          "コンソール表示のみで終了します")
+            return code
+        finally:
+            globals()["_PROGRESS_CALLBACK"] = previous_callback
+
     try:
         import serial
         from serial.tools import list_ports
     except ImportError:
-        print("pyserial が必要です: pip install pyserial")
-        return 2
+        _emit("pyserial が必要です: pip install pyserial")
+        result_blocks.append("判定: 判定不能 [等級E]\n"
+                             "詳細:\n  pyserial が必要です: "
+                             "pip install pyserial")
+        return finish(2)
+    _emit("進行状況: USB接続機器を確認しています")
     db = load_db()
     infos = {p.device: p for p in list_ports.comports()}
     ports = list(infos)
-    print("COMポート:", ports if ports else "なし")
+    _emit("COMポート:", ports if ports else "なし")
     targets = [port] if port else ports
     if not targets:
-        print("対象ポートがありません。モジュールをUSBでつないでください")
-        return 1
+        _emit("対象ポートがありません。モジュールをUSBでつないでください")
+        result_blocks.append("判定: 判定不能 [等級E]\n"
+                             "詳細:\n  対象ポートがありません。"
+                             "モジュールをUSBでつないでください")
+        return finish(1)
     if bridge:
+        _emit("進行状況: RAM UART Bridgeを起動しています")
         try:
             targets = [start_bridge(serial, list_ports, targets[0], bridge)]
         except Exception as e:
-            print(f"ブリッジ起動に失敗しました: {e}")
-            print("機器をリセットすれば元のファームウェアで起動します")
-            return 1
+            _emit(f"ブリッジ起動に失敗しました: {e}")
+            _emit("機器をリセットすれば元のファームウェアで起動します")
+            result_blocks.append(
+                "判定: 判定不能 [等級E]\n詳細:\n"
+                f"  ブリッジ起動に失敗しました: {e}\n"
+                "  機器をリセットすれば元のファームウェアで起動します")
+            return finish(1)
     bridged_ports = set()
     while targets:
         dev = targets.pop(0)
-        print(f"\n=== {dev} ===")
+        _emit(f"\n=== {dev} ===")
         # Re-read after bridge start: the COM number may have changed.
         infos = {p.device: p for p in list_ports.comports()}
-        for line in device_info_lines(infos.get(dev)):
-            print(line)
+        usb_name, usb_how = usb_device_name(infos.get(dev))
+        _emit(f"接続: {dev} / {usb_name} ({usb_how})")
+        _emit(f"進行状況: {dev} へ接続し、機器の応答を照会しています")
         found = None
         api_info = {}
         console_info = {}
@@ -3782,7 +4492,7 @@ def run(port=None, label='', bridge=None):
                 ser.rts = False
                 ser.open()
             except Exception as e:
-                print(f"  {baud}: 開けない ({e})")
+                _emit(f"  {baud}: 開けない ({e})")
                 break
             with ser:
                 data = probe_port(ser)
@@ -3793,6 +4503,7 @@ def run(port=None, label='', bridge=None):
                     # it. This is one generic path among several; failing
                     # it does not assume any other firmware kind.
                     paths.append("Meshtastic API")
+                    _emit("進行状況: Meshtastic APIで照会しています")
                     api_info, api_raw = meshtastic_api_probe(ser)
                     if api_raw:
                         data += api_raw
@@ -3803,6 +4514,7 @@ def run(port=None, label='', bridge=None):
                     # once in case a console silently swallowed the
                     # API binary. Tried at any baud, not just 115200.
                     paths.append("コンソール照会(help解析)")
+                    _emit("進行状況: コンソールへ読み取り専用照会を送っています")
                     console_info, console_raw = console_probe(
                         ser, db, confirmed=(mode == "confirmed"))
                     if console_raw:
@@ -3812,8 +4524,9 @@ def run(port=None, label='', bridge=None):
                 if baud == 115200 and bridge is None and dev not in bridged_ports:
                     auto, reason = should_auto_bridge(
                         infos.get(dev), data, api_info, console_info)
-                    print(f"ブリッジ自動判別: {reason}")
+                    _emit(f"ブリッジ自動判別: {reason}")
                     if auto:
+                        _emit("進行状況: RAM UART Bridgeを自動起動します")
                         auto_bridge = True
                         break
                 if not data and baud == 115200:
@@ -3830,7 +4543,7 @@ def run(port=None, label='', bridge=None):
                         # nRF52 etc.: RTS does not reboot it. Ask the user to
                         # press the reset button and capture the boot log
                         # (Meshtastic GPS probe result) for 15 seconds.
-                        print("応答がありません。機器のリセットボタンを押してください。"
+                        _emit("応答がありません。機器のリセットボタンを押してください。"
                               "15秒待ちます")
                         try:
                             ser.close()
@@ -3853,6 +4566,7 @@ def run(port=None, label='', bridge=None):
                 mon_ver = parse_mon_ver(data)
                 if not identified and not mon_ver:
                     paths.append("UBX MON-VER照会")
+                    _emit("進行状況: UBX MON-VERで照会しています")
                     safe_write(ser, ubx_frame(0x0A, 0x04))
                     time.sleep(0.3)
                     data2 = probe_port(ser, 1.5)
@@ -3864,6 +4578,7 @@ def run(port=None, label='', bridge=None):
                 # UBX MON-VER poll. No configuration is changed or saved.
                 if not identified:
                     paths.append("CASIC版数照会($PCAS06)")
+                    _emit("進行状況: CASIC版数照会を送っています")
                     safe_write(ser, nmea_sentence("PCAS06,0"))
                     safe_write(ser, ubx_frame(0x0A, 0x04))
                     time.sleep(0.3)
@@ -3883,50 +4598,69 @@ def run(port=None, label='', bridge=None):
                     # Nothing at this baud identified the device, whatever
                     # firmware it runs: try the next baud instead of
                     # giving up at 115200.
-                    print(f"  {baud}: 特定できず、次のボーレートを試します")
+                    _emit(f"  {baud}: 特定できず、次のボーレートを試します")
                     continue
                 if not console_info and kept_console:
                     console_info = kept_console
                 logname = time.strftime("gnss_inspector_" + (label + "_" if label else "") + "%Y%m%d_%H%M%S.log")
                 with open(logname, "wb") as f:
                     f.write(all_data)
-                print(f"生ログ保存: {logname} ({len(all_data)} bytes)")
-                found = (baud, proto, systems, mon_ver, model, l1s_seen, ic, sw, api_info, console_info, paths)
+                found = (baud, proto, systems, mon_ver, model, l1s_seen, ic, sw, api_info, console_info, paths, logname, len(all_data))
                 break
         if auto_bridge:
             try:
                 new_dev = start_bridge_auto(serial, list_ports, dev,
                                             infos.get(dev))
             except Exception as e:
-                print(f"ブリッジ自動起動に失敗しました: {e}")
-                print("機器をリセットすれば元のファームウェアで起動します")
-                return 1
+                _emit(f"ブリッジ自動起動に失敗しました: {e}")
+                _emit("機器をリセットすれば元のファームウェアで起動します")
+                result_blocks.append(
+                    "判定: 判定不能 [等級E]\n詳細:\n"
+                    f"  ブリッジ自動起動に失敗しました: {e}\n"
+                    "  機器をリセットすれば元のファームウェアで起動します")
+                return finish(1)
             if new_dev is None:
-                print("チップ照合: 特定できず。L1S等級は E (判定不能)")
+                _emit("チップ照合: 特定できず。L1S等級は E (判定不能)")
+                result_blocks.append(
+                    "判定: 判定不能 [等級E]\n"
+                    f"機器: {usb_name} ({usb_how})\n"
+                    "チップ: 特定できず")
                 continue
             bridged_ports.add(new_dev)
             targets.insert(0, new_dev)
             continue
         if found:
-            baud, proto, systems, mon_ver, model, l1s_seen, ic, sw, api_info, console_info, paths = found
-            print(f"ボーレート: {baud}")
-            tried = list(dict.fromkeys(paths))  # dedupe, keep order
-            if tried:
-                print("試した判別経路: " + " / ".join(tried))
+            (baud, proto, systems, mon_ver, model, l1s_seen, ic, sw,
+             api_info, console_info, paths, logname, logsize) = found
             hw_model = api_info.get("hw_model")
-            if hw_model is not None:
-                print(f"機器名: {HARDWARE_MODELS.get(hw_model, '不明')} "
-                      f"(Meshtastic API応答から特定、HardwareModel={hw_model})")
-            elif console_info and console_info.get("device"):
-                print(f"機器名: {console_info['device']['name']} "
-                      "(コンソール応答から特定)")
+            infos = {p.device: p for p in list_ports.comports()}
+            usb_name, usb_how = usb_device_name(infos.get(dev))
+            result_lines = [judge(
+                db, proto, systems, mon_ver, model, l1s_seen, ic, sw,
+                hw_model=hw_model, console=console_info or None,
+                device_name=f"{usb_name} ({usb_how})")]
             if api_info.get("firmware_version"):
-                print(f"ファームウェア: {api_info['firmware_version']}")
-            print(judge(db, proto, systems, mon_ver, model, l1s_seen, ic, sw,
-                        hw_model=hw_model, console=console_info or None))
+                result_lines.append(
+                    f"  ファームウェア: {api_info['firmware_version']}")
+            tried = list(dict.fromkeys(paths))
+            result_lines.append(
+                f"  接続: {dev} / {baud}bps"
+                + (" / " + "・".join(tried) if tried else ""))
+            result_lines.append(f"  生ログ: {logname} ({logsize} bytes)")
+            result_text = "\n".join(result_lines)
+            result_blocks.append(result_text)
+            _emit("進行状況: 判別が完了しました")
+            _emit("-" * 40)
+            _emit(result_text)
+            _emit("-" * 40)
         else:
-            print("どのボーレートでも応答を判別できませんでした")
-    return 0
+            _emit("どのボーレートでも応答を判別できませんでした")
+            result_blocks.append(
+                "判定: 判定不能 [等級E]\n"
+                f"機器: {usb_name} ({usb_how})\n"
+                "チップ: 特定できず\n"
+                "詳細:\n  どのボーレートでも応答を判別できませんでした")
+    return finish(0)
 
 
 def selftest():
@@ -4079,12 +4813,13 @@ def selftest():
     assert any("GNSS" in s for s in cinfo["gnss_lines"]), cinfo
     out = judge(db, "不明", [], {}, console=cinfo)
     assert "StickS3" in out and "AT6668" in out and "等級B" in out, out
-    assert "コンソール応答文" in out, out
+    assert out.splitlines()[0].startswith("判定:"), out
+    assert "コンソール応答文" not in out, out  # identified: no full dump
     print("---"); print(out)
     # console with device name only: chip stays unconfirmed, not guessed
     cinfo2 = parse_console_text(db, "StickS3 ready\r\n> ")
     out = judge(db, "不明", [], {}, console=cinfo2)
-    assert "チップ対応は未確認" in out and "等級" not in out.splitlines()[0], out
+    assert "チップ対応は未確認" in out and "等級E" in out.splitlines()[0], out
     # Generic help parsing: SPRESENSE receiver console seen 2026-12-14.
     # No device-specific code: status/show are picked from its own help
     # list, while serial2 on|off and satellites period are not sent.
@@ -4318,6 +5053,50 @@ def selftest():
     auto, _r = should_auto_bridge(_NrfInfo(), b"", {}, {})
     assert not auto, _r
     print("ブリッジ自動判別: OK")
+    # Window display: conclusion parsing and dynamic button row.
+    # The window itself needs a screen, so only the pure parts are
+    # checked here; an empty result never opens a window.
+    parsed = parse_result_block(
+        "判定: L1S対応あり（条件付き） [等級B]\n"
+        "機器: Cardputer ADV\n"
+        "チップ: AT6668\n"
+        "根拠:\n  機器の応答: SW=URANUS6\n"
+        "詳細:\n  特定方法: 応答から照合")
+    assert parsed["verdict"].startswith("L1S対応あり"), parsed
+    assert parsed["device"] == "Cardputer ADV", parsed
+    assert parsed["chip"] == "AT6668", parsed
+    assert parsed["rest"][0] == "根拠:", parsed
+    assert not any("判定:" in r or "機器:" in r or "チップ:" in r
+                   for r in parsed["rest"]), parsed
+    assert parse_result_block("")["verdict"].startswith("判定不能")
+    assert button_row_layout([100, 80], 400)["scroll"] is False
+    assert button_row_layout([100, 80], 150)["scroll"] is True
+    assert button_row_layout([100, 80], 400)["total_width"] == 188
+    assert show_result_window([]) is False
+    # Whole-flow window: device list labels, selection, status lines,
+    # and the guidance text (reset button, bridge, grades, thanks).
+    class _DevInfo:
+        device = "COM13"; product = None; manufacturer = "Silicon Labs"
+        vid = 0x10C4; pid = 0xEA60; serial_number = "X"
+    label = format_usb_device(_DevInfo())
+    assert label.startswith("COM13") and "CP210x" in label, label
+    assert "10C4:EA60" in label, label
+    devices = [("COM4", "a"), ("COM13", label)]
+    assert choose_initial_selection(devices) == 0
+    assert choose_initial_selection(devices, "COM13") == 1
+    assert choose_initial_selection([], None) is None
+    assert "リセットボタン" in status_from_progress(
+        "応答がありません。機器のリセットボタンを押してください。15秒待ちます")
+    assert status_from_progress(
+        "進行状況: Meshtastic APIで照会しています") == \
+        "Meshtastic APIで照会しています"
+    assert "ブリッジ" in status_from_progress(
+        "RAM UART Bridge (cardputer) を自動起動します")
+    for phrase in ("リセットボタン", "RAM UART Bridge", "t-miuraさん",
+                   "等級A", "等級E", "再検出", "判別を実行",
+                   "Flashは書き換わりません"):
+        assert phrase in GUIDE_TEXT, phrase
+    print("ウィンドウ表示: OK")
     print("\nSELFTEST OK")
     return 0
 
@@ -4329,6 +5108,18 @@ if __name__ == "__main__":
     ap.add_argument("--bridge", choices=["cardputer", "c6l"],
                     help="RAM UART Bridgeを明示指定して起動する "
                          "(通常は不要: 引数なしで自動判別する。互換用)")
+    ap.add_argument("--no-window", action="store_true",
+                    help="ウィンドウを出さずコンソールのみで実行する "
+                         "(通常は引数なしでウィンドウが開く)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
-    sys.exit(selftest() if args.selftest else run(args.port, args.label, args.bridge))
+    if args.selftest:
+        sys.exit(selftest())
+    if not args.no_window:
+        # Whole flow in the window: USB list, start, progress,
+        # guidance and result. Console output is kept as well.
+        code = run_gui(args.port, args.label, args.bridge)
+        if code is not None:
+            sys.exit(code)
+        print("ウィンドウ表示は使えないため、コンソールのみで実行します")
+    sys.exit(run(args.port, args.label, args.bridge, show_window=False))
