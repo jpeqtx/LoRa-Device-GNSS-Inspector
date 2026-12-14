@@ -103,7 +103,7 @@ Meshtasticファームウェアの場合も、同じ引数なし実行でAPI特�
 
 判定等級は次の5段階です。
 
-- 等級A：L1S対応あり。受信・復号の実績あり
+- 等級A：L1S対応あり。この機器自身の応答でL1S受信の痕跡・受信の仕組みを確認した場合のみ
 - 等級B：L1S対応あり（条件付き）。GNSS内部ファームウェアの更新や、復号ソフトの用意などが必要です
 - 等級C：仕様上はL1S対応だが、未検証
 - 等級D：L1S対応なし
@@ -111,19 +111,22 @@ Meshtasticファームウェアの場合も、同じ引数なし実行でAPI特�
 
 判定は、チップの信号対応、生データ出力の経路、ホスト側への露出、実捕捉確認の組み合わせで行います。資料間で食い違う場合は不一致として記録し、不明を対応なしに倒しません。
 
+**判定根拠の方針（伝聞は禁止）**：判定は、機器自身の応答と一次資料（メーカーのデータシート、公式製品リスト、開発者自身の公開情報）のみに基づきます。第三者の受信報告（コミュニティの実績等）は判定根拠に使わず、それだけでは等級Aとしません。等級Aは、この機器自身の応答にL1S受信の痕跡・受信の仕組みが確認できた場合（実機の痕跡）に限ります。チップ対応表の等級は一次資料で裏付けられる範囲とし、結果表示には「根拠の種類」を明示します。
+
 ## 対応機器と実機確認（2026年12月14日）
 
 | 機器 | 機器自体のGNSS | 接続モジュールのGNSS | 判定 |
 | --- | --- | --- | --- |
 | M5Stack Cardputer ADV＋Cap LoRa-1262 | 本体には内蔵なし。Cap LoRa-1262にAT6668内蔵 | — | 等級B（Cap内蔵GNSSの判定。Launcher稼働中でもブリッジ経由でAT6668と判別、2026年12月14日確認） |
-| Seeed SenseCAP T1000-E | AG3335系内蔵 | — | 等級A |
+| Seeed SenseCAP T1000-E | AG3335系内蔵 | — | 等級B（この個体のL1S受信痕跡は未確認。第三者の受信報告は判定根拠に使わないため、一次資料に基づく等級B） |
 | LilyGo T-Echo | L76K内蔵 | — | 等級D |
 | M5Stack StickS3 | 内蔵なし | 接続なし | 等級E（GNSS自体が無いため判定不能） |
 | M5Stack Unit C6L | 内蔵なし | 接続されていたGNSSモジュールはL76K | 等級D（接続モジュールの判定であり、Unit C6L自体の判定ではない） |
 | Sony SPRESENSE（災危通報受信機） | 内蔵GNSS（チップ名は応答から特定できず） | — | 等級A |
 | LilyGO T-Deck Plus（M10搭載ロット） | 内蔵GNSS（チップ名は応答から特定できず） | — | 等級A（ログにL1S受信の痕跡あり。2026年12月14日確認、ファームウェア2.8.4.367b9dc） |
+| LilyGO T-LoRa Pager | MIA-M10Q内蔵 | — | 等級A（チップ対応表では等級Bだが、ログにL1S受信の痕跡があり、この個体の受信実績として等級A。2026年12月14日確認） |
 
-T-Deck／T-Deck Plus、T-LoRa Pager等も、Meshtastic APIの機器特定から判定できます。ただしT-Deck系は搭載GNSSがロットで異なる（MIA-M10Q搭載ロットとL76K搭載ロット）ため、機器名だけでは確定できない場合があり、その旨を表示します。その場合でも、ログにL1S受信の痕跡があれば、その個体の受信実績として等級Aと判定します（チップ名は推測で埋めず「特定できず」と表示します）。痕跡が無くチップも確認できない場合は等級E、GNSSプローブ結果でMIA-M10Qと確認できれば等級B、L76Kと確認できれば等級Dです。
+T-Deck／T-Deck Plus、T-LoRa Pager等も、Meshtastic APIの機器特定から判定できます。ただしT-Deck系は搭載GNSSがロットで異なる（MIA-M10Q搭載ロットとL76K搭載ロット）ため、機器名だけでは確定できない場合があり、その旨を表示します。その場合でも、ログにL1S受信の痕跡があれば、その個体の受信実績として等級Aと判定します（チップ名は推測で埋めず「特定できず」と表示します）。痕跡が無くチップも確認できない場合は等級E、GNSSプローブ結果でMIA-M10Qと確認できれば等級B、L76Kと確認できれば等級Dです。チップが確認できている場合も、実際に受信している個体はチップ対応表の等級より実受信の痕跡を優先し、等級Aと判定します（T-LoRa Pagerで確認）。
 
 SPRESENSEは2026年12月14日に本ツールで実機判別実験を行いました。USB-UARTブリッジ接続でコンソール照会（help／status／show）を行い、衛星状態にQZSS-L1Sの項目とL1Sフレーム受信状態の表示があることから、「L1S対応あり（受信・復号の仕組みを応答で確認）［等級A］」と判定しました。チップ名は機器の応答からは取れなかったため、「チップ: 特定できず」と明示しています。下の一覧でSPRESENSE内蔵GNSS（CXD5602）が等級Aとなっているのは、災危通報受信機としての運用実績に基づくチップ自体の判定です。
 
@@ -155,7 +158,7 @@ SPRESENSEは2026年12月14日に本ツールで実機判別実験を行いまし
 | LilyGO T-Deck Plus (L76K variant) | — | Quectel L76K (AT6558R / CASIC) | D |
 | LilyGO T-LoRa Pager | 103 | u-blox MIA-M10Q | B |
 | LilyGO T-Beam SUPREME (MAX-M10S variant) | — | u-blox MAX-M10S | B |
-| Seeed T1000-E | 71 | Airoha (MediaTek group) AG3335A / AG3335M family | A |
+| Seeed T1000-E | 71 | Airoha (MediaTek group) AG3335A / AG3335M family | B |
 | LilyGO T-Echo | 7 | Quectel L76K (AT6558R / CASIC) | D |
 | Seeed Wio Tracker L1 | — | Quectel L76K (AT6558R / CASIC) | D |
 | motorola razr 60 Ultra | — | 未確認 | E |
@@ -163,7 +166,7 @@ SPRESENSEは2026年12月14日に本ツールで実機判別実験を行いまし
 | M5Stack Cap LoRa-1262 (M5STACK-U214) | — | CASIC (Zhongke Micro) AT6668 | B |
 | Heltec Wireless Tracker V1.1 / V2, Heltec T096 | 48 | Unicorecomm UC6580 | E |
 | RAK WisMesh Tag | 105 | CASIC (Zhongke Micro) AT6558 / AT6558R (ATGM336H modules) | E |
-| MeshPager X2 | — | Airoha (MediaTek group) AG3335A / AG3335M family | A |
+| MeshPager X2 | — | Airoha (MediaTek group) AG3335A / AG3335M family | B |
 | Heltec T114 | 69 | Quectel L76K (AT6558R / CASIC) | D |
 | LilyGO T-Beam V1.1 | — | u-blox NEO-6M | E |
 | M5Stack Cardputer ADV + Cap LoRa-1262 | 112 | CASIC (Zhongke Micro) AT6668 | B |
@@ -179,23 +182,20 @@ HardwareModel番号はMeshtasticの機器番号です。番号のない機器は
 ### 検出できるチップ一覧（全101件）
 
 <details>
-<summary>等級A：L1S対応あり（受信・復号の実績あり）（5件）</summary>
+<summary>等級A：L1S対応あり（自らの運用・機器応答で確認）（1件）</summary>
 
 | チップ | メーカー | 国 | L1S判定 |
 | --- | --- | --- | --- |
-| AG3335A / AG3335M family | Airoha (MediaTek group) | 台湾 | 等級A（L1S対応あり（受信・復号の実績あり）） |
 | CXD5602 internal GNSS (SPRESENSE main board) | Sony Semiconductor Solutions | 日本 | 等級A（L1S対応あり（受信・復号の実績あり）） |
-| NEO-M8T / LEA-M8T (TIM) | u-blox | スイス | 等級A（L1S対応あり（受信・復号の実績あり）） |
-| UBX-M8030-KT/-KT-FT/-Kx-DR (chip) | u-blox | スイス | 等級A（L1S対応あり（受信・復号の実績あり）） |
-| ZED-F9P | u-blox | スイス | 等級A（L1S対応あり（受信・復号の実績あり）） |
 
 </details>
 
 <details>
-<summary>等級B：L1S対応あり（条件付き）（15件）</summary>
+<summary>等級B：L1S対応あり（条件付き）（19件）</summary>
 
 | チップ | メーカー | 国 | L1S判定 |
 | --- | --- | --- | --- |
+| AG3335A / AG3335M family | Airoha (MediaTek group) | 台湾 | 等級B（L1S対応あり（条件付き）） |
 | AT6668 | CASIC (Zhongke Micro) | 中国 | 等級B（L1S対応あり（条件付き）） |
 | HD-1612-BV1 (chip undisclosed) | LOCOSYS | 台湾 | 等級B（L1S対応あり（条件付き）） |
 | OEM7 family (OEM719/729/7500/7600/7700/7720) | NovAtel (Hexagon) | カナダ | 等級B（L1S対応あり（条件付き）） |
@@ -210,6 +210,9 @@ HardwareModel番号はMeshtasticの機器番号です。番号のない機器は
 | SAM-M10Q | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
 | SAM-M8Q | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
 | UBX-M10050-KB (M10 chip) | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
+| NEO-M8T / LEA-M8T (TIM) | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
+| UBX-M8030-KT/-KT-FT/-Kx-DR (chip) | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
+| ZED-F9P | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
 | ZED-X20P | u-blox | スイス | 等級B（L1S対応あり（条件付き）） |
 
 </details>
