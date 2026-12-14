@@ -1126,7 +1126,37 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
         add(detail, f"データ形式: {proto}")
 
     lines = []
-    if chip:
+    # An actual L1S reception trace from this very unit outranks the
+    # chip table: a lot-mixed device (e.g. T-Deck Plus) whose chip is
+    # unconfirmed in the table is still grade A when its own log shows
+    # L1S reception. The chip name itself is never guessed.
+    l1s_trace = bool(l1s_seen or (console and console.get("l1s_trace")))
+    if l1s_trace:
+        lines.append("判定: L1S対応あり（受信・復号の実績あり）[等級A]")
+        if device:
+            lines.append(f"機器: {device}")
+        if chip:
+            lines.append(f"チップ: {chip['name']}")
+            sup = []
+            for sysname, ss in chip["signals"].items():
+                on = [k for k, v in ss.items() if v is True]
+                if on:
+                    sup.append(f"{sysname} {'/'.join(on)}")
+            if sup:
+                add(detail, "対応信号: " + "; ".join(sup))
+            if chip["l1s"].get("raw_output"):
+                add(detail, f"条件・出力経路: {chip['l1s']['raw_output']}")
+            if how:
+                add(detail, f"特定方法: {how}")
+            if chip["l1s"].get("grade_ceiling") != "A":
+                add(detail, "判定方法: チップ対応表の等級より、"
+                            "この個体のL1S受信痕跡を優先")
+        else:
+            lines.append("チップ: 特定できず（推測では埋めない）")
+            add(detail, "特定方法: ログ・応答にL1S受信の痕跡を確認"
+                        "（チップ対応表では未確認でも、"
+                        "この個体の受信実績で判定）")
+    elif chip:
         l1s = chip["l1s"]
         grade = l1s["grade_ceiling"]
         verdict = {
@@ -1205,8 +1235,8 @@ def judge(db, proto, systems, mon_ver, model=None, l1s_seen=False, ic=None, sw=N
         lines.append("詳細:")
         lines.extend("  " + d for d in det_lines)
     # コンソール応答文は、特定できなかった場合だけ出す
-    identified = chip is not None or bool(
-        console and (console.get("l1s_trace") or console.get("l1s_support")))
+    identified = chip is not None or l1s_trace or bool(
+        console and console.get("l1s_support"))
     if console and not identified:
         text = (console.get("text") or "").strip()
         if text:
@@ -4956,6 +4986,28 @@ def selftest():
     out = judge(db, "不明", [], {}, hw_model=121)
     assert "チップ対応は未確認" in out, out
     print("---"); print(out)
+    # T-Deck / T-Deck Plus (hw_model=50) is lot-mixed: the chip table
+    # has no entry, so the verdict follows this unit's own evidence.
+    # L1S reception trace in the log -> grade A, chip stays unguessed.
+    out = judge(db, "Meshtasticログ", [], {}, l1s_seen=True, hw_model=50)
+    assert "T-Deck" in out and "等級A" in out.splitlines()[0], out
+    assert "チップ: 特定できず（推測では埋めない）" in out, out
+    assert "ログにL1S受信の痕跡あり" in out, out
+    print("---"); print(out)
+    # No trace and chip unconfirmed -> grade E, as before.
+    out = judge(db, "Meshtasticログ", [], {}, hw_model=50)
+    assert "等級E" in out.splitlines()[0], out
+    assert "チップ対応は未確認" in out, out
+    # GNSS probe result identifies the fitted lot's chip.
+    out = judge(db, "Meshtasticログ", [], {}, model="UBLOX10",
+                hw_model=50)
+    assert "MIA-M10Q" in out and "等級B" in out.splitlines()[0], out
+    out = judge(db, "Meshtasticログ", [], {}, model="L76K", hw_model=50)
+    assert "L76K" in out and "等級D" in out.splitlines()[0], out
+    # A reception trace also outranks a grade-B chip-table entry.
+    out = judge(db, "Meshtasticログ", [], {}, model="UBLOX10",
+                l1s_seen=True, hw_model=50)
+    assert "MIA-M10Q" in out and "等級A" in out.splitlines()[0], out
     # API probe: log noise with false sync + split frames + stall then reply
     class _FakeSer:
         timeout = 0.5
@@ -5438,6 +5490,12 @@ def selftest():
     _out = judge(db, "不明", [], {}, console=_spr)
     assert "等級A" in _out.splitlines()[0], _out
     _fixed.append(("SPRESENSE", "QZSS-L1S項目", "A"))
+    # T-Deck Plus (M10 lot, DCR received): API hw_model=50, chip
+    # unconfirmed in the table, but the log carries an L1S reception
+    # trace -> grade A, chip name stays unguessed.
+    _check("T-Deck Plus (M10搭載ロット、L1S受信痕跡あり)",
+           judge(db, "Meshtasticログ", [], {}, l1s_seen=True, hw_model=50),
+           "特定できず", "A")
     print("実機確認済み判定の固定値 (全件一致):")
     for _name, _chip, _grade in _fixed:
         print(f"  {_name}: {_chip} / 等級{_grade}")
