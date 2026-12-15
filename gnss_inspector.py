@@ -3474,6 +3474,30 @@ def bridge_for_product(product):
     return None
 
 
+def bridge_already_running(info):
+    """(bool, reason): the RAM UART Bridge is already running.
+
+    Evidence is the USB descriptor alone, as reported from the
+    field (2026-12-14): PID 0x4001, or a USB product name
+    containing "UART Bridge". Such a device is already relaying
+    the GNSS UART, and the USB-OTG bridge ignores DTR/RTS reset
+    signalling, so trying to enter download mode again only
+    fails after retries. It must be judged by querying the GNSS
+    directly, with no bridge start, no Meshtastic API probe and
+    no console probe.
+    """
+    if info is None:
+        return False, ""
+    if getattr(info, "pid", None) == 0x4001:
+        return True, ("PID 4001のため、RAM UART Bridgeが既に"
+                      "起動済みと判別しました")
+    product = str(getattr(info, "product", None) or "")
+    if "uart bridge" in product.lower():
+        return True, ("USB製品名に「UART Bridge」を含むため、"
+                      "RAM UART Bridgeが既に起動済みと判別しました")
+    return False, ""
+
+
 def should_auto_bridge(info, data, api_info, console_info):
     """Decide from device evidence whether to auto-start the bridge.
 
@@ -3488,6 +3512,10 @@ def should_auto_bridge(info, data, api_info, console_info):
     (StickS3), a console reply that already carries direct chip /
     L1S evidence, direct GNSS data, and non-Espressif devices.
     """
+    already, reason = bridge_already_running(info)
+    if already:
+        return False, (reason + "。ブリッジ起動は行わず、"
+                       "GNSSへ直接問い合わせます")
     vid = getattr(info, "vid", None) if info is not None else None
     if vid != _ESPRESSIF_VID:
         return False, ("Espressif製USB機器ではないため、"
@@ -3899,7 +3927,7 @@ def start_bridge(serial, list_ports, dev, name):
 _USB_VIDPID_NAMES = {
     (0x10C4, 0xEA60): "Silicon Labs CP210x USB-UARTブリッジ接続の機器",
     (0x303A, 0x1001): "Espressif USB Serial/JTAG接続の機器 (ESP32系)",
-    (0x303A, 0x4001): "Espressif USB CDC接続の機器 (ESP32系)",
+    (0x303A, 0x4001): "RAM UART Bridge起動済みの機器 (ESP32系)",
     (0x1A86, 0x7523): "WCH CH340 USB-UARTブリッジ接続の機器",
     (0x1A86, 0x55D4): "WCH CH9102 USB-UARTブリッジ接続の機器",
     (0x0403, 0x6001): "FTDI FT232 USB-UARTブリッジ接続の機器",
@@ -4133,7 +4161,7 @@ GUIDE_TEXT = """【使い方】
 機器から応答が無い場合は、「機器のリセットボタンを押してください」と案内し、残り秒数を表示しながら待ちます。案内が出たら、機器のリセットボタンを1回押してください。USBが切断されてCOM番号が変わっても、自動で追随します。
 
 【RAM UART Bridgeについて】
-M5Stack製品（Cardputer ADV、Unit C6L、その他のESP32-S3／ESP32-C6搭載製品）では、RAM UART Bridge経由で内蔵・Grove接続GNSSへ直接問い合わせる判別を優先します。USB記述子だけでは判別できない製品でも、ROMブートローダのチップ識別（chip_id）と機器の応答を組み合わせて判別します。自動で進まない場合は、機器を選んで「ブリッジで判別」を押してください。ブリッジはRAM上でのみ実行され、Flashは書き換わりません。判別が終わったら機器をリセットすれば、元のファームウェアに戻ります。ブリッジ起動に失敗した場合は、RESETボタンを1回押して1秒待ってから再実行してください。それでも入らない場合は、BOOT（G0）ボタンを押したままRESETを押して離し、ダウンロードモードで起動してから再実行してください。
+M5Stack製品（Cardputer ADV、Unit C6L、その他のESP32-S3／ESP32-C6搭載製品）では、RAM UART Bridge経由で内蔵・Grove接続GNSSへ直接問い合わせる判別を優先します。USB記述子だけでは判別できない製品でも、ROMブートローダのチップ識別（chip_id）と機器の応答を組み合わせて判別します。自動で進まない場合は、機器を選んで「ブリッジで判別」を押してください。Webローダー等で既にブリッジが起動している機器（PID 4001、または製品名に「UART Bridge」を含む機器）は、ブリッジ起動を行わず、そのままGNSSへ直接問い合わせます。ブリッジはRAM上でのみ実行され、Flashは書き換わりません。判別が終わったら機器をリセットすれば、元のファームウェアに戻ります。ブリッジ起動に失敗した場合は、RESETボタンを1回押して1秒待ってから再実行してください。それでも入らない場合は、BOOT（G0）ボタンを押したままRESETを押して離し、ダウンロードモードで起動してから再実行してください。
 RAM UART Bridgeはt-miuraさんの成果物を使用しています。感謝いたします。
 
 【結果の読み方】
@@ -4634,6 +4662,15 @@ def run(port=None, label='', bridge=None, show_window=True,
                              "モジュールをUSBでつないでください")
         return finish(1)
     bridged_ports = set()
+    if bridge and bridge_already_running(infos.get(targets[0]))[0]:
+        # Already relaying the GNSS UART (web loader etc.): starting
+        # the bridge again cannot work -- the running USB-OTG bridge
+        # ignores DTR/RTS reset signalling. Judge the GNSS directly.
+        _emit("ブリッジ自動判別: " +
+              bridge_already_running(infos.get(targets[0]))[1] +
+              "。ブリッジ起動は行わず、GNSSへ直接問い合わせます")
+        bridged_ports.add(targets[0])
+        bridge = None
     if bridge:
         # bridge="auto": window-selected bridge discrimination for
         # M5Stack / ESP32-S3 / ESP32-C6 products whose USB descriptor
@@ -4666,6 +4703,16 @@ def run(port=None, label='', bridge=None, show_window=True,
         infos = {p.device: p for p in list_ports.comports()}
         usb_name, usb_how = usb_device_name(infos.get(dev))
         _emit(f"接続: {dev} / {usb_name} ({usb_how})")
+        already_bridge, already_reason = bridge_already_running(
+            infos.get(dev))
+        if already_bridge and dev not in bridged_ports:
+            # Bridge already running (web loader etc.): skip bridge
+            # start, Meshtastic API and console probes entirely and
+            # go straight to GNSS baud / model discrimination.
+            bridged_ports.add(dev)
+            _emit(f"ブリッジ自動判別: {already_reason}。"
+                  "ブリッジ起動・Meshtastic API照会・コンソール照会は"
+                  "行わず、GNSSへ直接問い合わせます")
         _emit(f"進行状況: {dev} へ接続し、機器の応答を照会しています")
         found = None
         api_info = {}
@@ -4676,7 +4723,9 @@ def run(port=None, label='', bridge=None, show_window=True,
         all_data = b""      # evidence across bauds, for the raw log
         kept_console = {}   # first unidentified console reply, if any
         if dev in bridged_ports:
-            paths.append("RAM UART Bridge経由GNSS直接照会")
+            paths.append("起動済みRAM UART Bridge経由GNSS直接照会"
+                         if already_bridge else
+                         "RAM UART Bridge経由GNSS直接照会")
         for baud in BAUDS:
             try:
                 ser = serial.Serial()
@@ -4694,7 +4743,8 @@ def run(port=None, label='', bridge=None, show_window=True,
                 data = probe_port(ser)
                 api_info = {}
                 console_info = {}
-                if baud == 115200 and classify(data) in ("不明", "Meshtasticログ"):
+                if baud == 115200 and dev not in bridged_ports \
+                        and classify(data) in ("不明", "Meshtasticログ"):
                     # Meshtastic API first, before RTS/MON-VER/PCAS pollute
                     # it. This is one generic path among several; failing
                     # it does not assume any other firmware kind.
@@ -4703,7 +4753,10 @@ def run(port=None, label='', bridge=None, show_window=True,
                     api_info, api_raw = meshtastic_api_probe(ser)
                     if api_raw:
                         data += api_raw
-                mode = console_probe_mode(data, api_info)
+                # A bridged port relays the GNSS UART: sending console
+                # text into it is pointless and pollutes the module.
+                mode = (None if dev in bridged_ports
+                        else console_probe_mode(data, api_info))
                 if mode is not None:
                     # A command-line console answered, or (fallback)
                     # nothing identified the device yet, so ask "help"
@@ -4728,7 +4781,8 @@ def run(port=None, label='', bridge=None, show_window=True,
                         _emit("進行状況: RAM UART Bridgeを自動起動します")
                         auto_bridge = True
                         break
-                if not data and baud == 115200:
+                if not data and baud == 115200 \
+                        and dev not in bridged_ports:
                     # Silent after boot (e.g. Meshtastic): pulse RTS to reboot
                     # the ESP32 and capture the boot log with the GPS probe.
                     try:
@@ -5341,6 +5395,27 @@ def selftest():
     # silent non-Espressif (nRF52): never bridge
     auto, _r = should_auto_bridge(_NrfInfo(), b"", {}, {})
     assert not auto, _r
+    # Bridge already running (web loader etc., 2026-12-14 field
+    # report): PID 0x4001 or product name "UART Bridge" must skip
+    # bridge start entirely -- the running USB-OTG bridge ignores
+    # DTR/RTS, so download-mode entry only fails after retries.
+    class _BridgedPidInfo:
+        product = None; manufacturer = None
+        vid = 0x303A; pid = 0x4001; serial_number = "B1"
+    class _BridgedNameInfo:
+        product = "M5Stack UART Bridge"; manufacturer = None
+        vid = 0x303A; pid = 0x1001; serial_number = "B2"
+    assert bridge_already_running(_BridgedPidInfo())[0]
+    assert bridge_already_running(_BridgedNameInfo())[0]
+    assert not bridge_already_running(_EspInfo())[0]
+    assert not bridge_already_running(_NrfInfo())[0]
+    assert not bridge_already_running(None)[0]
+    for _binfo in (_BridgedPidInfo(), _BridgedNameInfo()):
+        auto, _r = should_auto_bridge(_binfo, b"", {}, {})
+        assert not auto and "起動済み" in _r, _r
+    _bname, _bhow = usb_device_name(_BridgedPidInfo())
+    assert "起動済み" in _bname and "303A:4001" in _bhow, (_bname, _bhow)
+    print("ブリッジ起動済み機器の識別: OK")
     print("ブリッジ自動判別: OK")
     # ROM SYNC retry (2026-12-14 18:49, Launcher console): the reset
     # sequence must be sent again on every attempt, on the same open
